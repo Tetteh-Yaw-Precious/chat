@@ -223,7 +223,7 @@ pub(super) struct Badge {
     pub tooltip: Option<SharedString>,
 }
 
-fn read_text(path: &Path) -> Option<String> {
+pub(super) fn read_text(path: &Path) -> Option<String> {
     let size = std::fs::metadata(path).ok()?.len();
     (size <= MAX_FILE).then(|| std::fs::read_to_string(path).ok()).flatten()
 }
@@ -468,10 +468,19 @@ impl Workspace {
 
     /// Files may have changed on disk: show the open ones as they are now, and
     /// send servers the ones that changed.
-    pub(super) fn lsp_sync(&mut self) {
+    pub(super) fn lsp_sync(&mut self, cx: &mut Context<Self>) {
+        // A file in an editor follows the editor; its editor takes what changed
+        // on disk, or asks when there are unsaved edits.
+        let edited: Vec<PathBuf> = self.edits.keys().cloned().collect();
+        for path in &edited {
+            if let Some(disk) = read_text(path) {
+                self.edit_changed_on_disk(path, &disk, cx);
+            }
+        }
         let stale: Vec<PathBuf> = self
             .files
             .iter()
+            .filter(|(path, _)| !self.edits.contains_key(*path))
             .filter_map(|(path, view)| view.as_ref().ok().filter(|v| read_text(path).is_some_and(|t| t != v.text)).map(|_| path.clone()))
             .collect();
         for path in stale {
@@ -484,7 +493,12 @@ impl Workspace {
         for server in self.servers.all.values_mut() {
             let paths: Vec<PathBuf> = server.documents().cloned().collect();
             for path in paths {
-                if let Some(text) = read_text(&path) {
+                // What's typed, for a file in an editor; else what's on disk.
+                let text = match self.files.get(&path) {
+                    Some(Ok(view)) if self.edits.contains_key(&path) => Some(view.text.clone()),
+                    _ => read_text(&path),
+                };
+                if let Some(text) = text {
                     server.update(&path, text);
                 }
             }
@@ -584,7 +598,10 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pick_symbol(&mut self, source: LineSource, row: usize, line: &str, at: Option<usize>, point: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         // Away from the composer, so Escape and F12 reach the workspace.
-        self.focus.focus(window);
+        // The editor keeps the keys it has; elsewhere, Escape and F12 reach the workspace.
+        if !self.editor_focused(window, cx) {
+            self.focus.focus(window);
+        }
         let Some(range) = at.and_then(|ix| word_at(line, ix)) else {
             if self.symbol.take().is_some() {
                 cx.notify();
@@ -600,7 +617,7 @@ impl Workspace {
 
     /// Ask the server where the picked symbol is used in its pane; the text
     /// match shows until it answers, and stays if it has nothing to say.
-    fn request_highlights(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn request_highlights(&mut self, cx: &mut Context<Self>) {
         let Some(mark) = &self.symbol else { return };
         let Some(target) = self.target(&mark.source, mark.row, mark.at) else { return };
         let ticket = mark.id;
@@ -849,7 +866,10 @@ impl Workspace {
     /// place in the file, so its word is looked up by name instead.
     #[allow(clippy::too_many_arguments)]
     fn look(&mut self, look: Look, source: LineSource, row: usize, line: &str, at: Option<usize>, point: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window);
+        // The editor keeps the keys it has; elsewhere, Escape and F12 reach the workspace.
+        if !self.editor_focused(window, cx) {
+            self.focus.focus(window);
+        }
         let Some(range) = at.and_then(|ix| word_at(line, ix)) else { return };
         let word = line[range.clone()].to_string();
         let origin = Spot { row: matches!(source, LineSource::File(_)).then_some(row), tab: tab_of(&source) };
@@ -980,20 +1000,14 @@ impl Workspace {
     // ── Back and forward ────────────────────────────────────────────────────
 
     /// Where the view is now, to come back to.
-    fn here(&self) -> Option<Spot> {
+    fn here(&self, cx: &App) -> Option<Spot> {
         let tab = self.tabs.get(self.active)?.kind.clone();
         if let Some(at) = self.servers.at.as_ref().filter(|a| a.tab == tab) {
             return Some(at.clone());
         }
         let row = match &tab {
-            // The row in the middle of the view, since going there centres it.
-            TabKind::File(path) => self.file_scroll.get(path).map(|s| {
-                let state = s.0.borrow();
-                let item = state.last_item_size.map_or(px(20.), |i| i.item.height).max(px(1.));
-                let handle = &state.base_handle;
-                let index = ((-handle.offset().y + handle.bounds().size.height / 2.) / item).max(0.) as usize;
-                self.file_line_at(path, index)
-            }),
+            // The cursor's line, which going back puts the cursor on again.
+            TabKind::File(path) => self.editor_row(path, cx),
             _ => None,
         };
         Some(Spot { tab, row })
@@ -1009,7 +1023,7 @@ impl Workspace {
 
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
         let Some(spot) = self.servers.back.pop() else { return };
-        if let Some(here) = self.here() {
+        if let Some(here) = self.here(cx) {
             self.servers.forward.push(here);
         }
         self.go_to(spot, cx);
@@ -1017,7 +1031,7 @@ impl Workspace {
 
     pub(super) fn go_forward(&mut self, cx: &mut Context<Self>) {
         let Some(spot) = self.servers.forward.pop() else { return };
-        if let Some(here) = self.here() {
+        if let Some(here) = self.here(cx) {
             self.servers.back.push(here);
         }
         self.go_to(spot, cx);

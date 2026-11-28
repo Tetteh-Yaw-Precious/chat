@@ -196,11 +196,12 @@ pub fn empty(colors: Palette, glyph: impl Into<Icon>, title: impl Into<SharedStr
 impl Workspace {
     /// Wrap a popover trigger so its painted bounds are known when it is clicked.
     pub(super) fn anchor(&self, id: &'static str, trigger: impl IntoElement) -> Div {
-        let anchors = self.anchors.clone();
+        let (anchors, windows) = (self.anchors.clone(), self.anchor_windows.clone());
         div().relative().flex_shrink_0().child(trigger).child(
             canvas(
-                move |bounds, _, _| {
+                move |bounds, window, _| {
                     anchors.borrow_mut().insert(id, bounds);
+                    windows.borrow_mut().insert(id, window.window_handle());
                 },
                 |_, _, _, _| {},
             )

@@ -34,8 +34,8 @@ const SUGGESTED_MONO: &[&str] = &[
 /// The page's width, and the control column inside it. Descriptions get what
 /// is left as a fixed width: wrapped text in a flex column is measured before
 /// the column has its width, and runs into the control.
-const PAGE: f32 = 640.;
-const CONTROL: f32 = 220.;
+const PAGE: f32 = 560.;
+const CONTROL: f32 = 200.;
 const GAP: f32 = 24.;
 
 /// Interface families worth offering first, where installed.
@@ -50,8 +50,12 @@ const TAB_WIDTHS: &[usize] = &[2, 4, 8];
 const ACTIVITY_MODES: &[(ActivityMode, &str)] =
     &[(ActivityMode::Summary, "Summary"), (ActivityMode::Visible, "Visible"), (ActivityMode::Hidden, "Hidden")];
 
+/// Pauses offered before an edit saves itself, in milliseconds.
+const SAVE_DELAYS: &[(u64, &str)] = &[(500, "0.5 s"), (1000, "1 s"), (3000, "3 s")];
+pub(super) const DEFAULT_SAVE_DELAY: u64 = 1000;
+
 /// The sidebar beside the page.
-const SIDEBAR: f32 = 210.;
+const SIDEBAR: f32 = 196.;
 
 /// The pages of settings, in the sidebar's order.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -113,10 +117,10 @@ fn setting(colors: Palette, title: &str, description: &str, control: impl IntoEl
                 .w(px(PAGE - CONTROL - GAP))
                 .flex_shrink_0()
                 .gap(px(3.))
-                .child(div().text_size(px(crate::theme::scaled_ui(14.))).child(title.to_string()))
+                .child(div().text_size(px(crate::theme::scaled_ui(13.))).font_weight(FontWeight::MEDIUM).child(title.to_string()))
                 .child(
                     div()
-                        .text_size(px(crate::theme::scaled_ui(13.)))
+                        .text_size(px(crate::theme::scaled_ui(12.5)))
                         .line_height(relative(1.45))
                         .text_color(rgb(colors.muted))
                         .child(description.to_string()),
@@ -284,9 +288,12 @@ impl Workspace {
             self.settings.tab_width.unwrap_or(syntax::DEFAULT_TAB_WIDTH),
             self.settings.indent_guides.unwrap_or(true),
         );
-        // Open files hold their lines tab-expanded; read them again.
-        for (path, view) in self.files.iter_mut() {
-            *view = read_lines(path);
+        // Open files hold their lines tab-expanded; lay them out again, from
+        // the text they hold (an editor's may not be saved).
+        for view in self.files.values_mut() {
+            if let Ok(file) = view {
+                *view = Ok(Rc::new(FileView::from_text(file.text.clone())));
+            }
         }
     }
 
@@ -380,50 +387,56 @@ impl Workspace {
             )
     }
 
+    fn set_save_mode(&mut self, mode: SaveMode, cx: &mut Context<Self>) {
+        self.settings.save_mode = mode;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn save_mode_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let label = self.settings.save_mode.name();
+        self.popover_trigger(
+            "pref-save-mode",
+            picker(colors, "pref-save-mode-button", crate::theme::ui_font(), label.into()),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                SaveMode::ALL
+                    .iter()
+                    .map(|&mode| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(Item::new(mode.name()).checked(s.settings.save_mode == mode).on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.set_save_mode(mode, cx));
+                        }))
+                    })
+                    .collect()
+            },
+            cx,
+        )
+    }
+
+    fn save_delay_picker(&self, cx: &mut Context<Self>) -> Div {
+        let current = self.save_delay().as_millis() as u64;
+        SAVE_DELAYS.iter().fold(row().gap_4(), |row, &(ms, name)| {
+            row.child(
+                Radio::new(("save-delay", ms as usize))
+                    .label(name)
+                    .checked(current == ms)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.settings.save_delay_ms = (ms != DEFAULT_SAVE_DELAY).then_some(ms);
+                        let _ = s.settings.save();
+                        cx.notify();
+                    })),
+            )
+        })
+    }
+
     fn set_activity(&mut self, mode: ActivityMode, cx: &mut Context<Self>) {
         self.settings.activity = mode;
         let _ = self.settings.save();
         cx.notify();
-    }
-
-    fn set_project_palette(&mut self, palette: ProjectPalette, cx: &mut Context<Self>) {
-        self.settings.project_palette = palette;
-        let _ = self.settings.save();
-        cx.notify();
-    }
-
-    /// A swatch per palette: a few of its colours as it'd look on the rail.
-    fn project_palette_picker(&self, cx: &mut Context<Self>) -> Div {
-        let colors = palette(cx);
-        let current = self.settings.project_palette;
-        row().gap(px(6.)).children(ProjectPalette::ALL.into_iter().map(|choice| {
-            let hues = crate::theme::project_colors(choice, colors.dark);
-            let picked = choice == current;
-            col()
-                .id(SharedString::from(format!("project-palette-{}", choice.name())))
-                .items_center()
-                .gap(px(4.))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .grid()
-                        .grid_cols(4)
-                        .gap(px(3.))
-                        .p(px(5.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(rgb(if picked { colors.blue } else { colors.border }))
-                        .when(picked, |s| s.bg(rgb(colors.blue_tint)))
-                        .children(hues.iter().map(|h| div().size(px(7.)).rounded(px(2.)).bg(rgb(*h)))),
-                )
-                .child(
-                    div()
-                        .text_size(px(crate::theme::scaled_ui(11.)))
-                        .text_color(rgb(if picked { colors.text } else { colors.muted }))
-                        .child(choice.name()),
-                )
-                .on_click(cx.listener(move |s, _, _, cx| s.set_project_palette(choice, cx)))
-        }))
     }
 
     fn activity_picker(&self, cx: &mut Context<Self>) -> Div {
@@ -561,20 +574,25 @@ impl Workspace {
     fn pref_rows(&self, cx: &mut Context<Self>) -> Vec<Row> {
         use Section::*;
         let row = |section, group, title, description, control: AnyElement| Row { section, group, title, description, control };
-        vec![
+        let mut rows = vec![
             row(Appearance, "Fonts", "Interface font", "Everything outside code: the transcript, menus, tabs and panels.", self.font_picker(FontRole::Ui, cx).into_any_element()),
             row(Appearance, "Fonts", "Code font", "Code blocks in replies, open files, diffs and paths.", self.font_picker(FontRole::Mono, cx).into_any_element()),
             row(Appearance, "Fonts", "Interface font size", "The base size for chat text, controls, menus, tabs and panels.", self.font_size_picker(FontRole::Ui, cx).into_any_element()),
             row(Appearance, "Fonts", "Code font size", "The base size for code, paths and chip-style inlays.", self.font_size_picker(FontRole::Mono, cx).into_any_element()),
-            row(
-                Appearance,
-                "Projects",
-                "Project colours",
-                "The colours projects take on the rail. Each project keeps its colour, and no two share one until there are more than twelve.",
-                self.project_palette_picker(cx).into_any_element(),
-            ),
             row(Editor, "Code", "Tab width", "How many columns a tab character spans in open files, diffs and code blocks.", self.tab_width_picker(cx).into_any_element()),
             row(Editor, "Code", "Indent guides", "Faint vertical lines at each indent level in open files and diffs.", self.indent_guides_switch(cx).into_any_element()),
+            row(
+                Editor,
+                "Editing",
+                "Save edits",
+                "When a file you're editing is written to disk. ⌘ S saves at any time.",
+                self.save_mode_picker(cx).into_any_element(),
+            ),
+        ];
+        if self.settings.save_mode == SaveMode::AfterDelay {
+            rows.push(row(Editor, "Editing", "Save delay", "How long typing pauses before the file is saved.", self.save_delay_picker(cx).into_any_element()));
+        }
+        rows.extend([
             row(
                 Chat,
                 "Messages",
@@ -603,7 +621,8 @@ impl Workspace {
                 "Tiny memory games that arrive in the status bar's mail icon now and then while agents work, such as remembering a PIN until a few turns later.",
                 self.missions_switch(cx).into_any_element(),
             ),
-        ]
+        ]);
+        rows
     }
 
     /// The sidebar: search, then a row per section.
@@ -715,7 +734,7 @@ impl Workspace {
                 row()
                     .h(px(48.))
                     .flex_shrink_0()
-                    .pl(px(40.))
+                    .pl(px(32.))
                     .pr_3()
                     .gap_2()
                     .child(div().flex_1())
@@ -742,8 +761,8 @@ impl Workspace {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.prefs_page_scroll)
-                    .px(px(40.))
-                    .pb(px(40.))
+                    .px(px(32.))
+                    .pb(px(32.))
                     .child(page),
             );
         div()
@@ -766,7 +785,7 @@ impl Workspace {
             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.close_prefs(w, cx)))
             .child(
                 row()
-                    .w(px(SIDEBAR + PAGE + 80.))
+                    .w(px(SIDEBAR + PAGE + 64.))
                     .max_w(relative(0.94))
                     .h(px(640.))
                     .max_h(relative(0.92))

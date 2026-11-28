@@ -40,28 +40,25 @@ pub enum ActivityMode {
     Visible,
 }
 
-/// The colours projects take on the rail.
+/// When a file being edited is written back to disk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProjectPalette {
-    /// An even spread round the wheel, rich but not loud.
+#[serde(rename_all = "snake_case")]
+pub enum SaveMode {
+    /// When the editor loses focus: another pane, tab or window.
     #[default]
-    Aurora,
-    /// Punchy neon pinks, violets and blues.
-    Synthwave,
-    /// Soft and dusty.
-    Dusk,
-    /// Leaning cool, teals and blues, with a few warm accents.
-    Reef,
+    FocusChange,
+    /// A moment after typing stops.
+    AfterDelay,
+    /// Only with ⌘ S.
+    Manual,
 }
-impl ProjectPalette {
-    pub const ALL: [ProjectPalette; 4] = [Self::Aurora, Self::Synthwave, Self::Dusk, Self::Reef];
+impl SaveMode {
+    pub const ALL: [SaveMode; 3] = [Self::FocusChange, Self::AfterDelay, Self::Manual];
     pub fn name(self) -> &'static str {
         match self {
-            Self::Aurora => "Aurora",
-            Self::Synthwave => "Synthwave",
-            Self::Dusk => "Dusk",
-            Self::Reef => "Reef",
+            Self::FocusChange => "On focus change",
+            Self::AfterDelay => "After a delay",
+            Self::Manual => "Only with ⌘ S",
         }
     }
 }
@@ -126,8 +123,6 @@ pub struct Settings {
     pub activity: ActivityMode,
     /// What orders the thread list.
     pub thread_sort: ThreadSort,
-    /// The colours projects take on the rail.
-    pub project_palette: ProjectPalette,
     /// Whether threads that finish or need an answer out of sight post a
     /// system notification; unset means they do.
     pub notifications: Option<bool>,
@@ -135,6 +130,10 @@ pub struct Settings {
     pub tab_width: Option<usize>,
     /// Whether code views draw indent guides; unset means they do.
     pub indent_guides: Option<bool>,
+    /// When edited files are saved.
+    pub save_mode: SaveMode,
+    /// How long typing pauses before an edit is saved, with `AfterDelay`.
+    pub save_delay_ms: Option<u64>,
     /// The commit box's height, once dragged; unset means it grows with its text.
     pub commit_box_height: Option<f32>,
     /// Whether missions (tiny games from the status bar) are offered; unset means they are.

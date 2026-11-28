@@ -133,7 +133,7 @@ impl Workspace {
         scroll.scroll_to_item(len.saturating_sub(1), ScrollStrategy::Bottom);
     }
 
-    pub(super) fn server_log_view(&self, name: &str, root: &Path, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn server_log_view(&self, name: &str, root: &Path, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let key = (name.to_string(), root.to_path_buf());
         let lines: Rc<Vec<SharedString>> = Rc::new(self.servers.logs.get(&key).map(|l| l.iter().cloned().collect()).unwrap_or_default());
@@ -152,6 +152,10 @@ impl Workspace {
                 .child(label(colors, format!("{} lines", lines.len()))),
         );
         let count = lines.len();
+        // Scrolled sideways as a whole, like a code view, rather than cut short.
+        let sideways: SharedString = format!("server-log:{name}:{}", root.display()).into();
+        let offset = self.sideways_offset(&sideways);
+        let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
         let body = if count == 0 {
             div().p_4().text_color(rgb(colors.muted)).child("Nothing logged yet.").into_any_element()
         } else {
@@ -167,11 +171,9 @@ impl Workspace {
                             .px_3()
                             .flex()
                             .items_center()
-                            .whitespace_nowrap()
                             .overflow_hidden()
-                            .text_ellipsis()
                             .text_color(rgb(if quiet { colors.muted } else { colors.code }))
-                            .child(line)
+                            .child(div().flex_none().ml(-offset).whitespace_nowrap().child(line))
                     })
                     .collect()
             })
@@ -182,6 +184,8 @@ impl Workspace {
             .text_size(px(crate::theme::mono_size()))
             .into_any_element()
         };
+        // The 8px gutter stands for the rows' padding beyond the 16 `scroll_sideways` allows.
+        let body = if count == 0 { body } else { self.scroll_sideways(sideways, longest, 8., window, body, cx).into_any_element() };
         col()
             .size_full()
             .child(header)

@@ -73,6 +73,9 @@ pub fn installer(spec: &ServerSpec) -> Option<Installer> {
         "pyright" => Installer::Npm { dir: "pyright", packages: &["pyright"], bin: "pyright-langserver" },
         "rust-analyzer" if release_url("rust-analyzer").is_some() => Installer::Release { dir: "rust-analyzer", bin: "rust-analyzer" },
         "gopls" => Installer::Go { dir: "gopls", module: "golang.org/x/tools/gopls@latest", bin: "gopls" },
+        // HashiCorp's releases are versioned zips with no `latest` link; Go builds it as it does gopls.
+        "terraform-ls" => Installer::Go { dir: "terraform-ls", module: "github.com/hashicorp/terraform-ls@latest", bin: "terraform-ls" },
+        "prisma-language-server" => Installer::Npm { dir: "prisma-language-server", packages: &["@prisma/language-server"], bin: "prisma-language-server" },
         _ => return None,
     })
 }
@@ -281,6 +284,9 @@ mod tests {
         assert!(dirs.iter().all(|d| *d == "vscode-langservers-extracted"));
         assert!(matches!(installer(&spec("gopls")), Some(Installer::Go { .. })));
         assert!(installer(&spec("clangd")).is_none());
+        assert!(installer(&spec("sourcekit-lsp")).is_none());
+        assert!(matches!(installer(&spec("terraform-ls")), Some(Installer::Go { .. })));
+        assert!(matches!(installer(&spec("prisma-language-server")), Some(Installer::Npm { .. })));
         // A server pointed at another command is the user's own.
         let mut own = spec("typescript-language-server");
         own.command = "/opt/tsls".into();

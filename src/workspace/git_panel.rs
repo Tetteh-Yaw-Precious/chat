@@ -281,7 +281,7 @@ impl Workspace {
     /// diff in the open tab.
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
         // The watcher that wakes this also catches open files changing.
-        self.lsp_sync();
+        self.lsp_sync(cx);
         if self.git_refreshing || self.git_busy {
             self.git_queued = true;
             return;

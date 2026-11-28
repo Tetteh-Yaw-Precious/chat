@@ -447,7 +447,23 @@ impl Workspace {
     /// ⌘ L: add the selected lines of a file or diff, or else the transcript's
     /// selected text, to the message being written.
     pub(super) fn add_to_chat(&mut self, _: &AddToChat, window: &mut Window, cx: &mut Context<Self>) {
-        let added = match self.line_selection.take().or_else(|| self.code_text_lines()) {
+        // From a detached file: the composer is in the main window, so it's done there.
+        if let Some(main) = self.main_window.filter(|main| *main != window.window_handle()) {
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ = this.update(cx, |s, cx| s.add_to_chat(&AddToChat, window, cx));
+                });
+            });
+            return;
+        }
+        let editing = match self.tabs.get(self.active).map(|t| &t.kind) {
+            Some(TabKind::File(path)) if self.editing(path) => Some(path.clone()),
+            _ => None,
+        };
+        let picked = editing.and_then(|path| self.edit_selection(&path, cx));
+        let added = match picked.or_else(|| self.line_selection.take()).or_else(|| self.code_text_lines()) {
             Some(lines) => self.lines_mention(&lines),
             None => self.selection.borrow().text().filter(|t| !t.trim().is_empty()).map(|t| super::mentions::quote_mention(&t)),
         };

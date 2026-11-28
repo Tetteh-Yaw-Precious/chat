@@ -55,6 +55,10 @@ impl ServerSpec {
             Self::new("clangd", "clangd", &[], &["c", "cpp", "objective-c"], &["compile_commands.json", "CMakeLists.txt", ".clangd"]),
             Self::new("yaml-language-server", "yaml-language-server", &["--stdio"], &["yaml"], &[]),
             Self::new("taplo", "taplo", &["lsp", "stdio"], &["toml"], &[]),
+            // Ships with Xcode and the Swift toolchains, so it's on PATH as `/usr/bin/sourcekit-lsp`.
+            Self::new("sourcekit-lsp", "sourcekit-lsp", &[], &["swift"], &["Package.swift", "buildServer.json", "compile_commands.json"]),
+            Self::new("terraform-ls", "terraform-ls", &["serve"], &["terraform", "terraform-vars"], &[]),
+            Self::new("prisma-language-server", "prisma-language-server", &["--stdio"], &["prisma"], &["package.json"]),
         ]
     }
 
@@ -95,6 +99,12 @@ pub fn language_id(path: &Path) -> Option<&'static str> {
         "m" | "mm" => "objective-c",
         "yaml" | "yml" => "yaml",
         "toml" => "toml",
+        "swift" => "swift",
+        "tf" => "terraform",
+        "tfvars" => "terraform-vars",
+        // No default server: plain HCL (Packer, Nomad…) is left to one set in settings.
+        "hcl" => "hcl",
+        "prisma" => "prisma",
         _ => return None,
     })
 }
@@ -197,6 +207,10 @@ mod tests {
         assert_eq!(language_id(Path::new("/a/tsconfig.json")), Some("jsonc"));
         assert_eq!(language_id(Path::new("/a/package.json")), Some("json"));
         assert_eq!(language_id(Path::new("/a/README")), None);
+        assert_eq!(language_id(Path::new("/a/main.tf")), Some("terraform"));
+        assert_eq!(language_id(Path::new("/a/prod.tfvars")), Some("terraform-vars"));
+        assert_eq!(language_id(Path::new("/a/schema.prisma")), Some("prisma"));
+        assert_eq!(language_id(Path::new("/a/App.swift")), Some("swift"));
     }
 
     #[test]

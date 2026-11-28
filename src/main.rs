@@ -30,6 +30,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-n", NewThread, None),
         KeyBinding::new("cmd-o", AddProject, None),
         KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("cmd-s", Save, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
         KeyBinding::new("cmd-shift-[", PreviousTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -84,7 +85,14 @@ fn main() {
         worktree_tool::serve(&args[1..]);
         return;
     }
-    Application::new().with_assets(icons::Assets).run(move |cx| {
+    let app = Application::new().with_assets(icons::Assets);
+    // Files opened with Chat from Finder (its Open With menu, or dropped on
+    // the Dock icon) arrive here, before the app is up when they launched it.
+    let (opened, mut to_open) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        let _ = opened.unbounded_send(urls);
+    });
+    app.run(move |cx| {
         gpui_component::init(cx);
         theme::init(cx);
         workspace::init_terminal_keys(cx);
@@ -107,6 +115,7 @@ fn main() {
                     MenuItem::action("Add Project…", AddProject),
                     MenuItem::action("Open Terminal", OpenTerminal),
                     MenuItem::separator(),
+                    MenuItem::action("Save", Save),
                     MenuItem::action("Close Tab", CloseTab),
                 ],
             },
@@ -125,8 +134,35 @@ fn main() {
                 ],
             },
         ]);
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        cx.open_window(
+        let workspace = open_main_window(cx);
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            while let Some(urls) = to_open.next().await {
+                let paths: Vec<_> = urls.iter().filter_map(|u| file_path(u)).filter(|p| p.is_file()).collect();
+                let _ = cx.update(|cx| {
+                    for path in paths {
+                        let _ = workspace.update(cx, |s, cx| s.open_detached(path, cx));
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+}
+
+/// The main window, around the workspace it returns.
+fn open_main_window(cx: &mut App) -> WeakEntity<Workspace> {
+    let workspace = std::rc::Rc::new(std::cell::RefCell::new(WeakEntity::new_invalid()));
+    let made = workspace.clone();
+    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+    cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitleBar::title_bar_options()),
@@ -138,16 +174,44 @@ fn main() {
                 theme::sync(window, cx);
                 window.observe_window_appearance(theme::sync).detach();
                 let view = cx.new(|cx| Workspace::new(window, cx));
+                *made.borrow_mut() = view.downgrade();
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )
         .expect("Could not open Chat window");
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        cx.activate(true);
-    });
+    workspace.borrow().clone()
+}
+
+/// The path in a `file://` URL, its escapes undone.
+fn file_path(url: &str) -> Option<std::path::PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    // Past any host (`localhost`, usually none), at the path's first slash.
+    let rest = &rest[rest.find('/')?..];
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(a), Some(b)) = (bytes.get(i + 1).and_then(|&b| hex(b)), bytes.get(i + 2).and_then(|&b| hex(b)))
+        {
+            out.push((a * 16 + b) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    use std::os::unix::ffi::OsStringExt;
+    Some(std::ffi::OsString::from_vec(out).into())
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    #[test]
+    fn reads_file_urls() {
+        assert_eq!(super::file_path("file:///Users/me/a%20b/main.rs"), Some("/Users/me/a b/main.rs".into()));
+        assert_eq!(super::file_path("file://localhost/tmp/x%C3%A9.txt"), Some("/tmp/xé.txt".into()));
+        assert_eq!(super::file_path("https://example.com/x"), None);
+    }
 }

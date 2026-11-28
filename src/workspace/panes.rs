@@ -63,10 +63,13 @@ pub(super) struct LineSelection {
     pub source: LineSource,
     anchor: usize,
     head: usize,
-    dragging: bool,
+    pub(super) dragging: bool,
 }
 impl LineSelection {
-    fn rows(&self) -> std::ops::RangeInclusive<usize> {
+    pub(super) fn new(source: LineSource, anchor: usize, head: usize) -> Self {
+        Self { source, anchor, head, dragging: false }
+    }
+    pub(super) fn rows(&self) -> std::ops::RangeInclusive<usize> {
         self.anchor.min(self.head)..=self.anchor.max(self.head)
     }
 }
@@ -77,11 +80,11 @@ fn text_tint(colors: Palette) -> Hsla {
 }
 
 /// Width of the column the line-selection controls sit in.
-const GUTTER: f32 = 22.;
+pub(super) const GUTTER: f32 = 22.;
 
 /// How a code view lets lines be picked: who to tell, which pane this is, and
 /// the rows already picked.
-type Select<'a> = (&'a WeakEntity<Workspace>, &'a LineSource, Option<std::ops::RangeInclusive<usize>>);
+pub(super) type Select<'a> = (&'a WeakEntity<Workspace>, &'a LineSource, Option<std::ops::RangeInclusive<usize>>);
 
 /// A code row, led by a gutter for picking lines: a `+` shows on hover; a click
 /// picks the line, shift-click extends, and a drag from the gutter extends over
@@ -90,9 +93,32 @@ type Select<'a> = (&'a WeakEntity<Workspace>, &'a LineSource, Option<std::ops::R
 fn code_row(colors: Palette, select: Option<&Select>, n: usize) -> Div {
     // Full width, so a flashed or selected line is tinted to the pane's edge.
     let line = row().w_full().h(px(LINE)).group("code-line");
-    let Some((this, source, picked)) = select else {
+    let Some(select) = select else {
         return line;
     };
+    let (this, source, _) = select;
+    let (moved, up) = ((*this).clone(), (*this).clone());
+    let drag_source = (*source).clone();
+    line.child(line_gutter(colors, select, n, false))
+        .on_mouse_move(move |e: &MouseMoveEvent, _, cx| {
+            if e.pressed_button == Some(MouseButton::Left) {
+                moved.update(cx, |s, cx| s.drag_line(&drag_source, n, cx)).ok();
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            up.update(cx, |s, _| {
+                if let Some(lines) = &mut s.line_selection {
+                    lines.dragging = false;
+                }
+            })
+            .ok();
+        })
+}
+
+/// The gutter that leads a code row, for picking lines: see `code_row`. With
+/// `show`, its `+` shows without the row being hovered.
+pub(super) fn line_gutter(colors: Palette, select: &Select, n: usize, show: bool) -> Stateful<Div> {
+    let (this, source, picked) = select;
     let span = picked.as_ref().filter(|rows| rows.contains(&n)).map(|rows| (*rows.start(), *rows.end()));
     let plus = || icon(gpui_component::IconName::Plus).size(px(11.)).text_color(rgb(colors.primary_text));
     let mark = match span {
@@ -115,14 +141,15 @@ fn code_row(colors: Palette, select: Option<&Select>, n: usize) -> Div {
             .size(px(16.))
             .rounded(px(4.))
             .bg(rgb(colors.blue))
-            .when(span.is_none(), |s| s.opacity(0.).group_hover("code-line", |s| s.opacity(1.)))
+            .when(span.is_none() && !show, |s| s.opacity(0.).group_hover("code-line", |s| s.opacity(1.)))
             .child(plus()),
     };
     let adds = span.is_some_and(|(a, _)| a == n);
-    let (down, moved, up) = ((*this).clone(), (*this).clone(), (*this).clone());
-    let (press_source, drag_source) = ((*source).clone(), (*source).clone());
-    let gutter = div()
+    let down = (*this).clone();
+    let press_source = (*source).clone();
+    div()
         .id(("code-gutter", n))
+        .debug_selector(move || format!("code-gutter:{n}"))
         .w(px(GUTTER))
         .h_full()
         .flex_shrink_0()
@@ -133,21 +160,8 @@ fn code_row(colors: Palette, select: Option<&Select>, n: usize) -> Div {
         .child(mark)
         .when(adds, |s| s.tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Add to chat · ⌘ L").build(w, cx)))
         .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
             down.update(cx, |s, cx| s.press_gutter(press_source.clone(), n, e.modifiers.shift, window, cx)).ok();
-        });
-    line.child(gutter)
-        .on_mouse_move(move |e: &MouseMoveEvent, _, cx| {
-            if e.pressed_button == Some(MouseButton::Left) {
-                moved.update(cx, |s, cx| s.drag_line(&drag_source, n, cx)).ok();
-            }
-        })
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            up.update(cx, |s, _| {
-                if let Some(lines) = &mut s.line_selection {
-                    lines.dragging = false;
-                }
-            })
-            .ok();
         })
 }
 
@@ -527,7 +541,7 @@ fn sideways_track(bounds: Bounds<Pixels>, gutter: f32) -> Bounds<Pixels> {
 
 /// Who last changed a file's line and when, written after the code of the
 /// line the cursor is on; hovering shows the commit.
-fn blame_note(colors: Palette, git: &crate::git::FileInfo, i: usize, now: i64) -> Option<AnyElement> {
+pub(super) fn blame_note(colors: Palette, git: &crate::git::FileInfo, i: usize, now: i64) -> Option<AnyElement> {
     let commit = &git.commits[(*git.blame.get(i)?)?];
     let (who, tip) = if commit.committed() {
         let date = chrono::DateTime::from_timestamp(commit.time, 0).map(|d| d.format("%b %-d, %Y").to_string()).unwrap_or_default();
@@ -569,24 +583,19 @@ fn ago(seconds: i64) -> String {
 /// A row of a file view: one of the file's lines, or one of HEAD's lines a
 /// change replaced, shown above it while that change is open.
 #[derive(Clone)]
-pub(super) enum FileRow {
-    Line(usize),
-    Old { text: SharedString, at: usize, hunk: usize },
-}
-
 /// What a click on a change's bar does: open or close the change starting at
 /// `hunk`, and whether it's open now.
-struct BarToggle {
-    this: WeakEntity<Workspace>,
-    path: PathBuf,
-    hunk: usize,
-    open: bool,
+pub(super) struct BarToggle {
+    pub this: WeakEntity<Workspace>,
+    pub path: PathBuf,
+    pub hunk: usize,
+    pub open: bool,
 }
 
 /// The bar beside a file's line numbers marking its change since HEAD: green
 /// for added, amber for changed, and a red notch where lines were removed. A
 /// change that replaced or removed lines opens them above it on a click.
-fn change_bar(colors: Palette, id: usize, mark: Option<crate::git::Mark>, toggle: Option<BarToggle>) -> Stateful<Div> {
+pub(super) fn change_bar(colors: Palette, id: usize, mark: Option<crate::git::Mark>, toggle: Option<BarToggle>) -> Stateful<Div> {
     use crate::git::Mark;
     let notch = || div().absolute().left(px(-2.)).w(px(7.)).h(px(2.)).bg(rgb(colors.red));
     let bar = div()
@@ -603,8 +612,8 @@ fn change_bar(colors: Palette, id: usize, mark: Option<crate::git::Mark>, toggle
 }
 
 /// A change bar's room, wider than the bar so it's easy to hit.
-fn bar_cell(id: usize, bar: Div, toggle: Option<BarToggle>) -> Stateful<Div> {
-    div().id(("change-bar", id)).h_full().w(px(13.)).flex_shrink_0().child(bar).when_some(toggle, |s, t| {
+pub(super) fn bar_cell(id: usize, bar: Div, toggle: Option<BarToggle>) -> Stateful<Div> {
+    div().id(("change-bar", id)).debug_selector(move || format!("change-bar:{id}")).h_full().w(px(13.)).flex_shrink_0().child(bar).when_some(toggle, |s, t| {
         let tip = if t.open { "Hide the previous version" } else { "Show the previous version" };
         s.cursor_pointer()
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
@@ -632,221 +641,9 @@ impl Workspace {
         if relative.is_absolute() { crate::model::tilde(&relative) } else { relative.to_string_lossy().into_owned() }
     }
 
-    pub(super) fn file_view(&self, path: PathBuf, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let colors = palette(cx);
-        if let Some(media) = self.media.get(&path) {
-            return self.media_view(&path, media, cx);
-        }
-        let relative = self.relative(&path);
-        let file = match self.files.get(&path) {
-            Some(Ok(file)) => file.clone(),
-            Some(Err(why)) => return empty(colors, Glyph::FileText, relative, why.clone()).into_any_element(),
-            None => return empty(colors, Glyph::FileText, relative, "This file is no longer open.").into_any_element(),
-        };
-        let edited = self.current_thread().is_some_and(|t| t.changes().iter().any(|c| c.path == path));
-        let count = file.lines.len();
-        let key = SharedString::from(format!("file-{}", path.display()));
-        let offset = self.sideways_offset(&key);
-        let longest = file.lines.get(file.longest).map_or(0, |l| l.chars().count());
-        let source = LineSource::File(path.clone());
-        let selected = self.selected_rows(&source);
-        let this = cx.weak_entity();
-        let flash = self.flash.as_ref().filter(|f| f.path == path).map(|f| (f.rows.clone(), f.strength())).filter(|(_, k)| *k > 0.);
-        if flash.is_some() {
-            window.request_animation_frame();
-        }
-        let scroll = self.file_scroll.get(&path).cloned().unwrap_or_default();
-        let guides = Guides::new(colors, window, file.guides.0);
-        let symbol = self.symbol.clone();
-        let link = self.servers.link.clone();
-        let tints = tints(colors);
-        let git = self.file_git.get(&path).cloned();
-        let rows = self.file_rows(&path).map(Rc::new);
-        let list_count = rows.as_ref().map_or(count, |r| r.len());
-        let old_styles = rows.as_ref().and(git.as_ref()).and_then(|g| syntax::cached(&path.to_string_lossy(), &g.head));
-        let hunks_open = self.hunks_open.get(&path).cloned().unwrap_or_default();
-        let has_blame = git.as_ref().is_some_and(|g| !g.blame.is_empty());
-        let cursor = self.cursor_line.get(&source).copied();
-        let blame = git.clone().filter(|_| has_blame && self.show_blame).zip(cursor);
-        let now = chrono::Utc::now().timestamp();
-        let code_text = self.code_text_for(&source);
-        let file_path = path.clone();
-        // Only the lines on screen are built, so long files stay cheap.
-        let list = uniform_list(key.clone(), list_count, move |range, _, _| {
-            // Rows paint themselves back in; ones scrolled away must not answer the pointer.
-            code_text.borrow_mut().forget_layout();
-            range
-                .map(|k| {
-                    let toggle = |hunk: usize| BarToggle { this: this.clone(), path: file_path.clone(), hunk, open: hunks_open.contains(&hunk) };
-                    let i = match rows.as_ref().map(|r| &r[k]) {
-                        Some(FileRow::Old { text, at, hunk }) => {
-                            let marks = old_styles
-                                .as_ref()
-                                .and_then(|h| h.line(colors.dark, *at))
-                                .filter(|marks| marks.iter().all(|(r, _)| r.end <= text.len() && text.is_char_boundary(r.end)))
-                                .cloned()
-                                .unwrap_or_default();
-                            let bar = div().w(px(3.)).h_full().bg(rgb(colors.red));
-                            return row()
-                                .w_full()
-                                .h(px(LINE))
-                                .bg(rgb(colors.red_tint))
-                                .child(div().w(px(GUTTER)).flex_shrink_0())
-                                .child(number(colors, None, 44.).mr_2())
-                                .child(bar_cell(count + k, bar, Some(toggle(*hunk))))
-                                .child(code_cell(offset, StyledText::new(text.clone()).with_highlights(marks), guides.at(0), None, None).text_color(rgb(colors.code)))
-                                .into_any_element();
-                        }
-                        Some(FileRow::Line(i)) => *i,
-                        None => k,
-                    };
-                    let mark = git.as_ref().and_then(|g| g.marks.get(i).copied().flatten());
-                    let hunk = mark
-                        .and(git.as_ref())
-                        .and_then(|g| g.hunks.iter().find(|h| !h.old.is_empty() && h.marks(i, count)))
-                        .map(|h| toggle(h.new.start));
-                    let line = file.lines[i].clone();
-                    let marks = file.highlights.as_ref().and_then(|h| h.line(colors.dark, i)).cloned().unwrap_or_default();
-                    let decor = Decor { symbol: symbol.as_ref(), link: link.as_ref(), tints };
-                    let row_marks = decor.row(&source, i);
-                    let linked = row_marks.link.is_some();
-                    let marks = symbols::overlay(marks, &line, row_marks, tints);
-                    let pick = Pick { this: this.clone(), source: source.clone(), line: line.clone(), row: i, linked, text: code_text.clone(), tint: text_tint(colors) };
-                    code_row(colors, Some(&(&this, &source, selected.clone())), i)
-                        .when_some(flash.as_ref().filter(|(rows, _)| rows.contains(&i)), |s, (_, k)| {
-                            s.bg(Hsla::from(rgb(colors.amber)).opacity(0.22 * k))
-                        })
-                        .when(cursor == Some(i), |s| s.bg(rgb(colors.hover)))
-                        .on_mouse_down(MouseButton::Right, {
-                            let (this, path, selected) = (this.clone(), file_path.clone(), selected.clone());
-                            move |e: &MouseDownEvent, window, cx| {
-                                // The lines picked, when the press is on them; else this one.
-                                let rows = selected.clone().filter(|rows| rows.contains(&i)).unwrap_or(i..=i);
-                                let lines = (rows.start() + 1, rows.end() + 1);
-                                this.update(cx, |s, cx| s.code_menu(path.clone(), lines, e.position, window, cx)).ok();
-                            }
-                        })
-                        .when(selected.as_ref().is_some_and(|rows| rows.contains(&i)), |s| s.bg(rgb(colors.selected)))
-                        .child(number(colors, Some(i + 1), 44.).mr_2())
-                        .child(change_bar(colors, i, mark, hunk))
-                        .child(
-                            code_cell(
-                                offset,
-                                StyledText::new(line).with_highlights(marks),
-                                guides.at(file.guides.1[i]),
-                                Some(pick),
-                                blame.as_ref().filter(|(_, at)| *at == i).and_then(|(g, _)| blame_note(colors, g, i, now)),
-                            )
-                                .text_color(rgb(colors.code)),
-                        )
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>()
-        })
-        .track_scroll(scroll.clone())
-        .size_full()
-        .py_2()
-        .font_family(mono())
-        .text_size(px(crate::theme::mono_size()));
-        col()
-            .size_full()
-            .child(pane_header(
-                colors,
-                Glyph::FileCode,
-                &relative,
-                row()
-                    .gap_2()
-                    .font_family(crate::theme::ui_font())
-                    .when(edited, |s| s.child(pill("Edited in this thread", colors.amber, colors.amber_tint)))
-                    .when_some(self.lsp_badge(&path), |s, badge| {
-                        let text = if badge.warn {
-                            pill(badge.text, colors.amber, colors.amber_tint)
-                        } else {
-                            label(colors, badge.text)
-                        };
-                        let tip = badge.tooltip;
-                        s.child(
-                            div()
-                                .id("lsp-badge")
-                                .child(text)
-                                .when_some(tip, |s, tip| s.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))),
-                        )
-                    })
-                    .child(label(colors, format!("{count} lines")))
-                    .child(self.open_with_button(&path, cx))
-                    .when(has_blame, |s| {
-                        s.child(
-                            toggle(colors, "file-blame", Glyph::Branch, "Blame", self.show_blame)
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.show_blame = !s.show_blame;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            ))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.scroll_sideways(key, longest, GUTTER + 65., window, list, cx))
-                    .vertical_scrollbar(&scroll)
-                    .on_mouse_move(cx.listener(Self::drag_text))
-                    .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx))),
-            )
-            .into_any_element()
-    }
-
-    /// A file view's rows while any of its changes are open, HEAD's lines for
-    /// each placed above the lines that replaced them; `None` when none are.
-    pub(super) fn file_rows(&self, path: &Path) -> Option<Vec<FileRow>> {
-        let open = self.hunks_open.get(path).filter(|o| !o.is_empty())?;
-        let git = self.file_git.get(path)?;
-        let Some(Ok(file)) = self.files.get(path) else { return None };
-        let head: Vec<&str> = git.head.lines().collect();
-        let mut hunks = git.hunks.iter().filter(|h| open.contains(&h.new.start)).peekable();
-        let mut rows = Vec::with_capacity(file.lines.len());
-        for i in 0..=file.lines.len() {
-            while let Some(h) = hunks.next_if(|h| h.new.start <= i) {
-                rows.extend(h.old.clone().filter_map(|at| {
-                    Some(FileRow::Old { text: syntax::expand_tabs(head.get(at)?).into(), at, hunk: h.new.start })
-                }));
-            }
-            if i < file.lines.len() {
-                rows.push(FileRow::Line(i));
-            }
-        }
-        Some(rows)
-    }
-
-    /// Where file line `line` sits in its view's list, past any open changes above it.
-    pub(super) fn file_list_index(&self, path: &Path, line: usize) -> usize {
-        let (Some(open), Some(git)) = (self.hunks_open.get(path), self.file_git.get(path)) else { return line };
-        line + git.hunks.iter().filter(|h| open.contains(&h.new.start) && h.new.start <= line).map(|h| h.old.len()).sum::<usize>()
-    }
-
-    /// The file line at row `index` of its view's list; an open change's old
-    /// lines count as the line below them.
-    pub(super) fn file_line_at(&self, path: &Path, index: usize) -> usize {
-        let (Some(open), Some(git)) = (self.hunks_open.get(path), self.file_git.get(path)) else { return index };
-        let mut shift = 0;
-        for h in git.hunks.iter().filter(|h| open.contains(&h.new.start)) {
-            let first = h.new.start + shift;
-            if index < first {
-                break;
-            }
-            if index < first + h.old.len() {
-                return h.new.start;
-            }
-            shift += h.old.len();
-        }
-        index - shift
-    }
-
     /// Open or close the change starting at line `hunk`: HEAD's lines it
     /// replaced show above it while open.
-    fn toggle_hunk(&mut self, path: &Path, hunk: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle_hunk(&mut self, path: &Path, hunk: usize, cx: &mut Context<Self>) {
         let open = self.hunks_open.entry(path.to_path_buf()).or_default();
         if !open.remove(&hunk) {
             open.insert(hunk);
@@ -855,7 +652,7 @@ impl Workspace {
     }
 
     /// The header's way out to another editor: a list of the installed ones.
-    fn open_with_button(&self, path: &Path, cx: &mut Context<Self>) -> Div {
+    pub(super) fn open_with_button(&self, path: &Path, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let trigger = row()
             .id(OPEN_WITH)
@@ -883,7 +680,7 @@ impl Workspace {
 
     /// Wrap a code view whose lines are drawn with `code_cell`: sideways scrolling
     /// over it shifts the code and leaves the line numbers where they are.
-    fn scroll_sideways(&self, key: SharedString, longest: usize, gutter: f32, window: &Window, view: impl IntoElement, cx: &mut Context<Self>) -> Div {
+    pub(super) fn scroll_sideways(&self, key: SharedString, longest: usize, gutter: f32, window: &Window, view: impl IntoElement, cx: &mut Context<Self>) -> Div {
         let glyph = glyph_width(window);
         let content = glyph * longest as f32 + px(16.);
         self.sideways.borrow_mut().entry(key.clone()).or_default().content = content;
@@ -1038,7 +835,7 @@ impl Workspace {
     }
 
     /// Put a pane's cursor on row `row`, where its blame shows.
-    fn place_cursor(&mut self, source: &LineSource, row: usize, cx: &mut Context<Self>) {
+    pub(super) fn place_cursor(&mut self, source: &LineSource, row: usize, cx: &mut Context<Self>) {
         if self.cursor_line.insert(source.clone(), row) != Some(row) {
             cx.notify();
         }
@@ -1080,11 +877,27 @@ impl Workspace {
 
     /// The text selection for a pane showing `source`: a selection made in
     /// another pane no longer shows.
-    fn code_text_for(&self, source: &LineSource) -> select::Shared {
-        if self.code_text_source.as_ref() != Some(source) {
-            self.code_text.borrow_mut().clear();
+    /// Whether a window shows `source`: the main one's active tab, or a detached file.
+    fn showing(&self, source: &LineSource) -> bool {
+        let active = self.tabs.get(self.active).map(|t| &t.kind);
+        match source {
+            LineSource::File(path) => self.detached.contains_key(path) || active == Some(&TabKind::File(path.clone())),
+            LineSource::Diff(path) => active == Some(&TabKind::Diff(path.clone())),
+            LineSource::GitDiff(path, staged) => active == Some(&TabKind::GitDiff(path.clone(), *staged)),
         }
-        self.code_text.clone()
+    }
+
+    fn code_text_for(&self, source: &LineSource) -> select::Shared {
+        match &self.code_text_source {
+            Some(owner) if owner == source => self.code_text.clone(),
+            // Text selected in a pane still showing — the other window's, with a
+            // file detached — stays; this pane draws with a selection of its own.
+            Some(owner) if self.showing(owner) => select::Shared::default(),
+            _ => {
+                self.code_text.borrow_mut().clear();
+                self.code_text.clone()
+            }
+        }
     }
 
     /// A press on a line's code: places the text cursor, takes a word on a
@@ -1164,13 +977,13 @@ impl Workspace {
     }
 
     /// The selected rows, when they are in `source`.
-    fn selected_rows(&self, source: &LineSource) -> Option<std::ops::RangeInclusive<usize>> {
+    pub(super) fn selected_rows(&self, source: &LineSource) -> Option<std::ops::RangeInclusive<usize>> {
         self.line_selection.as_ref().filter(|l| &l.source == source).map(LineSelection::rows)
     }
 
     /// A press in a code row's gutter. The `+` atop picked lines adds them to
     /// the chat; anywhere else picks lines.
-    fn press_gutter(&mut self, source: LineSource, n: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn press_gutter(&mut self, source: LineSource, n: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !extend && self.selected_rows(&source).is_some_and(|rows| *rows.start() == n) {
             self.add_to_chat(&AddToChat, window, cx);
             return;
@@ -1194,7 +1007,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn drag_line(&mut self, source: &LineSource, n: usize, cx: &mut Context<Self>) {
+    pub(super) fn drag_line(&mut self, source: &LineSource, n: usize, cx: &mut Context<Self>) {
         if let Some(lines) = &mut self.line_selection
             && lines.dragging
             && &lines.source == source

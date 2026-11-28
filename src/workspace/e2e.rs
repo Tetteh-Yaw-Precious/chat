@@ -127,6 +127,26 @@ impl Driver<'_> {
     /// The middle of character `col` (counted in characters, as shown) of a
     /// pane's row.
     fn point(&mut self, row: usize, col: usize) -> Point<Pixels> {
+        // A file shows in its editor: ask it where the character is.
+        let ws = self.ws.clone();
+        let in_editor = self.cx.update(|_, cx| {
+            let s = ws.read(cx);
+            let TabKind::File(path) = &s.tabs[s.active].kind else { return None };
+            let (edit, Some(Ok(file))) = (s.edits.get(path)?, s.files.get(path)) else { return None };
+            let raw = file.text.split('\n').nth(row)?;
+            let start: usize = file.text.split('\n').take(row).map(|l| l.len() + 1).sum();
+            let shown = file.lines.get(row)?;
+            // Character `col` as shown, back to a byte as written.
+            let shown_byte = shown.char_indices().nth(col).map_or(shown.len(), |(i, _)| i);
+            let span = crate::workspace::syntax::source_span(raw, shown_byte, shown_byte);
+            let offset = start + (span.as_ptr() as usize - raw.as_ptr() as usize);
+            Some(edit.input.read(cx).point_for_offset(offset))
+        });
+        if let Some(at) = in_editor {
+            let at = at.unwrap_or_else(|| panic!("row {row} isn't in view"));
+            let (glyph, line) = self.cx.update(|window, _| (super::panes::glyph_width(window), window.line_height()));
+            return point(at.x + glyph * 0.5, at.y + line / 2.);
+        }
         let key: &'static str = Box::leak(format!("code:{row}").into_boxed_str());
         let bounds = self.cx.debug_bounds(key).unwrap_or_else(|| panic!("row {row} isn't drawn"));
         let glyph = self.cx.update(|window, _| super::panes::glyph_width(window));
@@ -798,7 +818,7 @@ fn offers_other_editors(cx: &mut TestAppContext) {
     };
     let at = right_click(&mut d, "notes.go");
     let (items, _) = labels(&mut d).expect("a menu on the file");
-    assert_eq!(items, ["Open with", "Reveal in Finder", "Copy link", "Copy permalink"]);
+    assert_eq!(items, ["Open with", "Reveal in Finder", "Open in new window", "Copy link", "Copy permalink"]);
     hover_first(&mut d, at);
     let (_, sub) = labels(&mut d).unwrap();
     assert_eq!(sub.expect("the submenu opens"), ["Coder [img]", "Jotter"]);
@@ -816,6 +836,214 @@ fn offers_other_editors(cx: &mut TestAppContext) {
     hover_first(&mut d, at);
     let (_, sub) = labels(&mut d).expect("a menu on the folder");
     assert_eq!(sub.expect("the submenu opens"), ["Coder [img]"]);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A file tab moves into a window of its own and back; the file stays open
+/// (lines, server) while either shows it, and is let go once neither does.
+#[gpui::test]
+fn detaches_a_file_into_its_own_window(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let file = project.join("src/util.rs");
+    let opened = file.clone();
+    d.act(move |s, cx| s.open(TabKind::File(opened), cx));
+    let tab = d.read(|s| s.tabs.iter().position(|t| t.kind == TabKind::File(file.clone()))).expect("a tab for the file");
+
+    d.act(move |s, cx| s.detach(tab, cx));
+    assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(file.clone()))), "the tab left the strip");
+    assert!(d.read(|s| s.detached.contains_key(&file) && matches!(s.files.get(&file), Some(Ok(_)))), "the file is still open, in its window");
+    let window = d.read(|s| s.detached[&file]).expect("its window is open");
+    assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 2);
+
+    // Opening it again brings its window forward rather than adding a tab.
+    let again = file.clone();
+    d.act(move |s, cx| s.open(TabKind::File(again), cx));
+    assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(file.clone()))));
+    d.act(|s, cx| s.open_detached(s.detached.keys().next().unwrap().clone(), cx));
+    assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 2, "one window per file");
+
+    // Back to a tab: the window closes, the file stays open in the tab.
+    let back = file.clone();
+    d.act(move |s, cx| s.attach(back, cx));
+    assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 1);
+    assert!(d.read(|s| s.tabs.iter().any(|t| t.kind == TabKind::File(file.clone())) && s.files.contains_key(&file)));
+
+    // Closing a detached window lets the file go.
+    let tab = d.read(|s| s.tabs.iter().position(|t| t.kind == TabKind::File(file.clone()))).unwrap();
+    d.act(move |s, cx| s.detach(tab, cx));
+    let window = d.read(|s| s.detached.get(&file).copied().flatten()).filter(|w| *w != window).expect("a new window");
+    d.cx.update(|_, cx| window.update(cx, |_, window, _| window.remove_window()).unwrap());
+    d.settle();
+    assert!(d.read(|s| s.detached.is_empty() && !s.files.contains_key(&file)), "nothing holds the file anymore");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Editing a file, which always shows in an editor: what's typed is saved
+/// as the setting says — on leaving the editor, after a pause, or with ⌘ S —
+/// and a change on disk under unsaved edits asks rather than overwrites.
+#[gpui::test]
+fn edits_and_saves_files(cx: &mut TestAppContext) {
+    use crate::settings::SaveMode;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let file = project.join("src/util.rs");
+    let opened = file.clone();
+    d.act(move |s, cx| s.open(TabKind::File(opened), cx));
+    let disk = || std::fs::read_to_string(project.join("src/util.rs")).unwrap();
+    let typed = |d: &mut Driver, text: &'static str| {
+        let ws = d.ws.clone();
+        let path = project.join("src/util.rs");
+        d.cx.update(|window, cx| {
+            let input = ws.read(cx).edits[&path].input.clone();
+            input.update(cx, |s, cx| s.insert(text, window, cx));
+        });
+        d.settle();
+    };
+    let dirty = |d: &mut Driver| {
+        let path = d.read(|s| s.edits.keys().next().cloned()).expect("an editor");
+        d.read(move |s| s.edits[&path].dirty)
+    };
+    // Away from the editor: the workspace takes the keys back.
+    let blur = |d: &mut Driver| {
+        let ws = d.ws.clone();
+        d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window));
+        d.settle();
+    };
+
+    // Focus only comes and goes in the window in front.
+    d.cx.update(|window, _| window.activate_window());
+    d.settle();
+    // On focus change, the default. A file opens in its editor; a click puts
+    // the keys there.
+    assert!(d.read(|s| s.editing(&file)), "the file shows in an editor");
+    d.click(0, 0, Modifiers::none());
+    typed(&mut d, "// one\n");
+    assert!(dirty(&mut d));
+    assert_eq!(disk(), UTIL, "nothing is written while the editor has focus");
+    blur(&mut d);
+    assert!(disk().starts_with("// one\n"), "leaving the editor saves");
+    assert!(!dirty(&mut d));
+    assert!(d.read(|s| matches!(s.files.get(&file), Some(Ok(v)) if v.text.starts_with("// one"))), "the view reads the saved text");
+
+    // Only with ⌘ S.
+    d.act(|s, _| s.settings.save_mode = SaveMode::Manual);
+    typed(&mut d, "// two\n");
+    blur(&mut d);
+    assert!(!disk().contains("// two") && dirty(&mut d), "leaving doesn't save");
+    d.keys("cmd-s");
+    assert!(disk().contains("// two") && !dirty(&mut d), "⌘ S does");
+
+    // Changed on disk under unsaved edits: marked, not overwritten either way.
+    typed(&mut d, "// mine\n");
+    std::fs::write(&file, "// theirs\n").unwrap();
+    d.act(|s, cx| s.lsp_sync(cx));
+    assert!(d.read(|s| s.edits[&file].conflict), "the conflict shows");
+    assert_eq!(disk(), "// theirs\n");
+    let kept = file.clone();
+    d.act(move |s, cx| s.keep_edit(&kept, cx));
+    d.keys("cmd-s");
+    assert!(disk().contains("// mine") && !disk().contains("theirs"), "kept edits save over the disk's");
+
+    // Without unsaved edits the editor takes the new text.
+    std::fs::write(&file, "// fresh\n").unwrap();
+    d.act(|s, cx| s.lsp_sync(cx));
+    d.settle();
+    assert_eq!(d.cx.update(|_, cx| d.ws.read(cx).edits[&file].input.read(cx).value().to_string()), "// fresh\n");
+
+    // After a delay.
+    d.act(|s, _| {
+        s.settings.save_mode = SaveMode::AfterDelay;
+        s.settings.save_delay_ms = Some(100);
+    });
+    typed(&mut d, "// later\n");
+    assert!(!disk().contains("later"));
+    // Test timers keep their own clock.
+    d.cx.executor().advance_clock(Duration::from_millis(150));
+    d.settle();
+    assert!(disk().contains("// later"), "the pause saves");
+
+    // Closing its tab lets the editor go.
+    let tab = d.read(|s| s.tabs.iter().position(|t| t.kind == TabKind::File(file.clone()))).unwrap();
+    d.act(move |s, cx| s.close(tab, cx));
+    assert!(d.read(|s| !s.editing(&file)));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// What the viewer drew around code, now in the editor: Git's change bars,
+/// with a change's old lines shown inline on a click; picking lines in the
+/// gutter to add to the chat; blame; the right-click menu.
+#[gpui::test]
+fn decorates_the_editor(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let main_rs = project.join("src/main.rs");
+    let opened = main_rs.clone();
+    d.act(move |s, cx| s.open(TabKind::File(opened), cx));
+    d.wait("Git's marks", 10, |d| d.read(|s| s.file_git.contains_key(&project.join("src/main.rs"))));
+    let bounds = |d: &mut Driver, key: String| {
+        let key: &'static str = Box::leak(key.into_boxed_str());
+        d.cx.debug_bounds(key)
+    };
+
+    // `unused` was removed above row 4 and `again` added at row 5: bars for both.
+    assert!(bounds(&mut d, "change-bar:5".into()).is_some(), "a bar for the added line");
+    let bar = bounds(&mut d, "change-bar:4".into()).expect("a bar where a line was removed");
+    let before = d.point(5, 1);
+    let line = d.point(6, 1).y - before.y;
+    d.cx.simulate_click(bar.center(), Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.hunks_open.get(&project.join("src/main.rs")).is_some_and(|o| !o.is_empty())), "the change opens");
+    // HEAD's line shows above, as a row of its own: the code below moves down one.
+    let after = d.point(5, 1);
+    assert!((after.y - before.y - line).abs() < px(1.), "moved {:?} for a {line:?} row", after.y - before.y);
+    let old = bounds(&mut d, format!("change-bar:{}", 10_000 + 4)).expect("the old line's bar");
+    // A click on the old line's bar closes it again.
+    d.cx.simulate_click(old.center(), Modifiers::none());
+    d.settle();
+    assert!((d.point(5, 1).y - before.y).abs() < px(1.), "closed again");
+
+    // Lines picked in the gutter, then added to the chat.
+    let first = bounds(&mut d, "code-gutter:2".into()).expect("a gutter on row 2");
+    d.cx.simulate_click(first.center(), Modifiers::none());
+    let last = bounds(&mut d, "code-gutter:3".into()).unwrap();
+    d.cx.simulate_click(last.center(), Modifiers::shift());
+    d.settle();
+    let rows = d.read(|s| s.line_selection.as_ref().map(|l| l.rows()));
+    assert_eq!(rows, Some(2..=3));
+    d.keys("cmd-l");
+    let mentions = d.read(|s| s.file_mentions.borrow().len());
+    assert_eq!(mentions, 1, "the lines went to the composer");
+    assert_eq!(d.active(), TabKind::Chat);
+
+    // Typing moves the marks along with the text.
+    let opened = main_rs.clone();
+    d.act(move |s, cx| s.open(TabKind::File(opened), cx));
+    d.click(0, 0, Modifiers::none());
+    let ws = d.ws.clone();
+    let path = main_rs.clone();
+    d.cx.update(|window, cx| {
+        let input = ws.read(cx).edits[&path].input.clone();
+        input.update(cx, |s, cx| s.insert("// new\n", window, cx));
+    });
+    d.cx.executor().advance_clock(Duration::from_millis(200));
+    d.settle();
+    let marks = d.read(|s| s.file_git[&project.join("src/main.rs")].marks.iter().take(7).cloned().collect::<Vec<_>>());
+    assert_eq!(marks[0], Some(crate::git::Mark::Added), "the typed line is marked: {marks:?}");
+    assert!(marks[1..5].iter().all(Option::is_none) && marks[5].is_some() && marks[6].is_some(), "the change moved down a row: {marks:?}");
+
+    // The right-click menu.
+    let at = d.point(1, 1);
+    d.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    d.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.popup_anchor), Some("code-menu"));
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -860,7 +1088,20 @@ fn selects_text_in_code_panes(cx: &mut TestAppContext) {
     let opened = util.clone();
     d.act(move |s, cx| s.open(TabKind::File(opened), cx));
     d.wait("util.rs", 10, |d| d.read(|s| matches!(s.files.get(&util), Some(Ok(_)))));
-    let selected = |d: &mut Driver| d.read(|s| s.code_text_selected());
+    // A file's selection is its editor's; a diff's is the pane's own.
+    let selected = |d: &mut Driver| {
+        let ws = d.ws.clone();
+        d.cx.update(|_, cx| {
+            let s = ws.read(cx);
+            match &s.tabs[s.active].kind {
+                TabKind::File(path) => s.edits.get(path).map(|e| e.input.read(cx)).and_then(|input| {
+                    let range = input.selected_bytes();
+                    (!range.is_empty()).then(|| input.value()[range].to_string())
+                }),
+                _ => s.code_text_selected(),
+            }
+        })
+    };
 
     // From `fn` on row 1 to just before `* 2` on row 2.
     let (from, to) = (d.point(1, 4), d.point(2, 6));
@@ -881,6 +1122,9 @@ fn selects_text_in_code_panes(cx: &mut TestAppContext) {
     d.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     d.settle();
     assert_eq!(selected(&mut d).as_deref(), Some("twice"));
+    // Escape lets go a step at a time: the word the press picked, then the selection.
+    d.keys("escape");
+    assert_eq!(d.picked(), None);
     d.keys("escape");
     assert_eq!(selected(&mut d), None);
 

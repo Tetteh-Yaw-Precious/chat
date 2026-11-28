@@ -252,6 +252,11 @@ pub fn cached(name: &str, text: &str) -> Option<Rc<Highlights>> {
     })
 }
 
+/// The code colours, for gpui-component's own code editor.
+pub fn editor_theme(dark: bool) -> std::sync::Arc<HighlightTheme> {
+    std::sync::Arc::new(if dark { ONE_DARK.clone() } else { ONE_LIGHT.clone() })
+}
+
 /// Code colours: Atom's One Dark and One Light, in plain weights.
 static ONE_DARK: LazyLock<HighlightTheme> = LazyLock::new(|| {
     one(

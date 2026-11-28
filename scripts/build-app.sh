@@ -17,6 +17,13 @@ if [ -f assets/AppIcon.icns ]; then
   cp assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
   icon_key="<key>CFBundleIconFile</key><string>AppIcon</string>"
 fi
+extensions=""
+for ext in rs toml ts tsx mts cts js jsx mjs cjs go mod py pyi rb swift kt kts java scala c h cc cpp cxx hpp hh m mm cs fs zig lua sh bash zsh fish \
+  md mdx json jsonc json5 yaml yml css scss sass less html htm vue svelte astro sql graphql gql proto lock env ini cfg conf \
+  ex exs erl hrl hs ml mli dart php nix tf hcl dockerfile make cmake gradle vim el clj cljs edn r jl sol txt log diff patch; do
+  extensions="$extensions      <string>$ext</string>
+"
+done
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -31,6 +38,36 @@ $icon_key
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>CFBundleDocumentTypes</key>
+<array>
+  <dict>
+    <key>CFBundleTypeName</key><string>Source code and text</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+    <key>LSItemContentTypes</key>
+    <array>
+      <string>public.text</string>
+      <string>public.plain-text</string>
+      <string>public.source-code</string>
+      <string>public.script</string>
+      <string>public.shell-script</string>
+      <string>public.json</string>
+      <string>public.xml</string>
+      <string>public.yaml</string>
+      <string>net.daringfireball.markdown</string>
+    </array>
+  </dict>
+  <dict>
+    <!-- Kinds macOS has no type for (Rust, TOML, TSX, ...), by extension. -->
+    <key>CFBundleTypeName</key><string>Source file</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+    <key>CFBundleTypeExtensions</key>
+    <array>
+$extensions
+    </array>
+  </dict>
+</array>
 </dict></plist>
 PLIST
 # macOS remembers privacy grants (Documents, Screen Recording, ...) by the

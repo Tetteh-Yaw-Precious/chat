@@ -52,3 +52,8 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The editor, with hooks the file pane needs (gutter, decorations, inline
+# rows). Patched from 0.5.0; see vendor/gpui-component/PATCHES.md.
+[patch.crates-io]
+gpui-component = { path = "vendor/gpui-component" }

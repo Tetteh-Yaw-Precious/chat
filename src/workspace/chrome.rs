@@ -108,45 +108,39 @@ fn state_mark(colors: Palette, state: ThreadState, unread: bool) -> AnyElement {
 /// The widest a tab's label grows before it ends in an ellipsis.
 const TAB_LABEL: f32 = 200.;
 
+/// A project's avatar letters: the first letter of each of its first two words
+/// when its name has several (split on spaces, dashes and underscores), or
+/// else its first two letters.
 fn initials(name: &str) -> String {
-    name.chars().take(2).collect::<String>().to_uppercase()
+    let mut words = name.split([' ', '-', '_']).filter(|w| !w.is_empty());
+    let picked: String = match (words.next(), words.next()) {
+        (Some(a), Some(b)) => a.chars().take(1).chain(b.chars().take(1)).collect(),
+        (Some(a), None) => a.chars().take(2).collect(),
+        _ => name.chars().take(2).collect(),
+    };
+    picked.to_uppercase()
 }
 
 /// How long a project goes without activity before its colour greys out.
 const STALE_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Where in the palette a project's colour search starts, from its parent
-/// folder and name, so it stays put when projects move. FNV-1a, so it doesn't
-/// change between Rust releases.
-fn project_seed(path: &Path) -> u64 {
-    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let key = format!("{}/{}", path.parent().map(name).unwrap_or_default(), name(path));
+/// A project's colour, from its whole path, so no two folders on disk share
+/// one by name alone. FNV-1a, so it doesn't change between Rust releases. Any hue
+/// on the wheel, with a little play in saturation and lightness, kept bright
+/// enough to read on the theme.
+fn project_hue(colors: Palette, path: &Path) -> u32 {
+    let key = path.to_string_lossy();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in key.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    hash
-}
-
-/// Steps taken round a palette of 12 looking for a free colour: 5 shares no
-/// factor with 12, so it reaches every one, and it skips the neighbours that
-/// look most alike.
-const COLOR_STRIDE: usize = 5;
-
-/// Each project's place in a palette of `n` colours, in rail order: its seed
-/// picks a start, then it steps on until it finds a colour no project above
-/// has. Distinct until there are more projects than colours, then shared.
-fn project_slots<'a>(paths: impl Iterator<Item = Option<&'a Path>>, n: usize) -> Vec<Option<usize>> {
-    let mut taken = vec![false; n];
-    paths
-        .map(|path| {
-            let start = (project_seed(path?) % n as u64) as usize;
-            let slot = (0..n).map(|k| (start + k * COLOR_STRIDE) % n).find(|&i| !taken[i]).unwrap_or(start);
-            taken[slot] = true;
-            Some(slot)
-        })
-        .collect()
+    let h = (hash % 360) as f32 / 360.;
+    let s = 0.55 + ((hash >> 16) % 30) as f32 / 100.;
+    let l = if colors.dark { 0.62 } else { 0.40 } + ((hash >> 32) % 10) as f32 / 100.;
+    let c = Rgba::from(hsla(h, s, l, 1.));
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    byte(c.r) << 16 | byte(c.g) << 8 | byte(c.b)
 }
 
 /// A project's initials on a folder of its colour: a tab over a body, the
@@ -271,6 +265,14 @@ impl Workspace {
             let mut entries = vec![open_with_item(&editors, &path, dir)];
             entries.push(reveal_item(&editors, &path));
             if !dir {
+                let (weak, path) = (weak.clone(), path.clone());
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new("Open in new window").icon(IconName::ExternalLink).on_click(move |_, cx| {
+                        let _ = weak.update(cx, |s, cx| s.open_detached(path.clone(), cx));
+                    }),
+                ));
+            }
+            if !dir {
                 entries.extend(link_entries(&weak, &path, None, position));
             }
             entries
@@ -342,6 +344,11 @@ impl Workspace {
             {
                 entries.push(open_with_item(&editors, path, false));
                 entries.extend(link_entries(&weak, path, None, position));
+            }
+            if matches!(kind, TabKind::File(_)) {
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new("Open in new window").icon(IconName::ExternalLink).on_click(act(Workspace::detach)),
+                ));
             }
             if matches!(kind, TabKind::Terminal(_)) {
                 entries.push(crate::menu::Entry::Item(
@@ -438,16 +445,14 @@ impl Workspace {
     pub(super) fn rail(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let mut list = col().items_center().pt_2().gap(px(2.));
-        let hues = crate::theme::project_colors(self.settings.project_palette, colors.dark);
-        let slots = project_slots(self.projects.iter().map(|p| p.path.as_deref()), hues.len());
         for (i, p) in self.projects.iter().enumerate() {
             let active = self.project == i;
             // Projects untouched for a day fade to grey. One with no times at
             // all, like one just added, keeps its colour.
             let last = p.threads.iter().filter_map(|t| t.last_active()).max();
             let stale = last.is_some_and(|at| crate::model::now_ms() - at > STALE_MS);
-            let hue = match slots[i] {
-                Some(slot) if !stale => hues[slot],
+            let hue = match p.path.as_deref() {
+                Some(path) if !stale => project_hue(colors, path),
                 _ => colors.muted,
             };
             // Where a dragged project would land: a dash above this one (gap `i`),
@@ -1054,7 +1059,7 @@ impl Workspace {
             TabKind::Diff(path) => return self.diff_view(path.clone(), window, cx),
             TabKind::GitDiff(path, staged) => self.git_diff_view(path, *staged, window, cx),
             TabKind::Terminal(cwd) => return self.terminal_view(cwd, cx),
-            TabKind::ServerLog(name, root) => return self.server_log_view(name, root, cx),
+            TabKind::ServerLog(name, root) => return self.server_log_view(name, root, window, cx),
             TabKind::GitOutput(root) => return self.git_output_view(root, cx),
         };
         // A Git diff that failed to load already says why in its place.
@@ -1303,24 +1308,17 @@ mod thread_order_tests {
 }
 
 #[cfg(test)]
-mod project_color_tests {
-    use super::project_slots;
-    use std::path::PathBuf;
+mod initials_tests {
+    use super::initials;
 
     #[test]
-    fn projects_get_distinct_colours_that_stay_put() {
-        let paths: Vec<PathBuf> = (0..12).map(|i| PathBuf::from(format!("/code/project-{i}"))).collect();
-        let slots = project_slots(paths.iter().map(|p| Some(p.as_path())), 12);
-        let mut seen: Vec<usize> = slots.iter().map(|s| s.unwrap()).collect();
-        seen.sort();
-        seen.dedup();
-        assert_eq!(seen.len(), 12, "twelve projects, twelve colours");
-        // The same projects get the same colours; a 13th shares one.
-        assert_eq!(project_slots(paths.iter().map(|p| Some(p.as_path())), 12), slots);
-        let mut more = paths.clone();
-        more.push("/code/project-12".into());
-        assert!(project_slots(more.iter().map(|p| Some(p.as_path())), 12)[12].is_some());
-        // Chats, with no folder, takes no colour.
-        assert_eq!(project_slots([None, Some(paths[0].as_path())].into_iter(), 12)[0], None);
+    fn initials_take_a_letter_per_word() {
+        assert_eq!(initials("chat"), "CH");
+        assert_eq!(initials("my project"), "MP");
+        assert_eq!(initials("build-app"), "BA");
+        assert_eq!(initials("snake_case_name"), "SC");
+        assert_eq!(initials("-leading"), "LE");
+        assert_eq!(initials("x"), "X");
+        assert_eq!(initials(""), "");
     }
 }

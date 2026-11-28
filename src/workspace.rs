@@ -3,6 +3,8 @@
 mod chat;
 mod commands;
 mod dashboard;
+mod detached;
+mod editing;
 mod effort;
 mod file_kind;
 mod find;
@@ -28,6 +30,7 @@ mod terminal;
 mod toast;
 mod usage;
 pub use terminal::init_terminal_keys;
+pub use syntax::editor_theme;
 mod ui;
 #[cfg(test)]
 mod e2e;
@@ -37,7 +40,7 @@ use crate::{
     store,
     menu::{self as popover, Menu},
     model::{Block, Project, Session, Thread, ThreadState, tilde},
-    settings::{ActivityMode, FollowUpMode, ProjectPalette, Settings, ThreadSort},
+    settings::{ActivityMode, FollowUpMode, SaveMode, Settings, ThreadSort},
     theme::{Palette, mono, palette},
 };
 use futures::StreamExt;
@@ -89,6 +92,7 @@ actions!(
         OpenFound,
         FoundUp,
         FoundDown,
+        Save,
     ]
 );
 
@@ -229,8 +233,6 @@ pub struct Workspace {
     files: HashMap<PathBuf, Result<Rc<FileView>, SharedString>>,
     /// Open images and videos, shown as pictures rather than lines.
     media: HashMap<PathBuf, media::Media>,
-    /// Where each open file is scrolled, so a link can jump to a line.
-    file_scroll: HashMap<PathBuf, UniformListScrollHandle>,
     /// Each open file's changes since HEAD and blame, read in the background.
     file_git: HashMap<PathBuf, Rc<crate::git::FileInfo>>,
     /// Changes in each open file whose replaced lines show above them, by
@@ -431,6 +433,21 @@ pub struct Workspace {
     mission_ui: missions::MissionUi,
     /// Phones paired to reach this Mac, and the ones connected.
     remote: remote::RemoteState,
+    /// The window the workspace itself draws in, known from its first frame.
+    main_window: Option<AnyWindowHandle>,
+    /// Each open file's editor, by path, wherever it shows.
+    edits: HashMap<PathBuf, editing::Edit>,
+    /// The file line under the pointer, whose gutter shows its `+`.
+    code_hover: Option<(PathBuf, usize)>,
+    /// Files open in windows of their own, out of the tab strip; `None`
+    /// while the window is still opening.
+    detached: HashMap<PathBuf, Option<AnyWindowHandle>>,
+    /// The window the open popover belongs to, and the one the pointer was
+    /// last in: overlays draw there, as a detached file shares this state.
+    popup_window: Option<AnyWindowHandle>,
+    pointer_window: Option<AnyWindowHandle>,
+    /// Which window each popover trigger was last painted in.
+    anchor_windows: Rc<RefCell<HashMap<&'static str, AnyWindowHandle>>>,
     _quit: Option<Subscription>,
 }
 
@@ -524,7 +541,6 @@ impl Workspace {
             listings_revision: 0,
             files: HashMap::new(),
             media: HashMap::new(),
-            file_scroll: HashMap::new(),
             file_git: HashMap::new(),
             hunks_open: HashMap::new(),
             cursor_line: HashMap::new(),
@@ -642,6 +658,13 @@ impl Workspace {
             mission_ui: missions::MissionUi::new(cx),
             store,
             remote: remote::RemoteState::new(),
+            main_window: None,
+            detached: HashMap::new(),
+            edits: HashMap::new(),
+            code_hover: None,
+            popup_window: None,
+            pointer_window: None,
+            anchor_windows: Rc::default(),
             _quit: None,
         };
         cx.spawn(async move |this, cx| {
@@ -653,7 +676,10 @@ impl Workspace {
         })
         .detach();
         // Whatever hasn't been written yet is written on the way out.
-        workspace._quit = Some(cx.on_app_quit(|s, _| {
+        workspace._quit = Some(cx.on_app_quit(|s, cx| {
+            if s.settings.save_mode != SaveMode::Manual {
+                s.save_all_edits(cx);
+            }
             s.save_now();
             s.lsp_shutdown();
             async {}
@@ -683,6 +709,10 @@ impl Workspace {
         workspace.remote_init(cx);
         cx.observe_window_activation(window, |s, window, cx| {
             s.window_active = window.is_window_active();
+            // Leaving the window is a change of focus too.
+            if !s.window_active && s.settings.save_mode == SaveMode::FocusChange {
+                s.save_all_edits(cx);
+            }
             // Coming back to the window is seeing the thread on show.
             if s.window_active && let Some(t) = s.current_thread_mut() {
                 crate::notify::withdraw(t.id);
@@ -1653,15 +1683,11 @@ impl Workspace {
             self.terminals.insert(cwd.clone(), view);
         }
         if let TabKind::File(path) = &kind {
-            if let Some(media) = media::kind(path) {
-                // Kept so the tab counts as open, but never read as text.
-                self.files.insert(path.clone(), Err("This file isn't text.".into()));
-                self.open_media(path.clone(), media, cx);
-            } else {
-                self.files.insert(path.clone(), read_lines(path));
-                self.file_scroll.entry(path.clone()).or_default();
-                self.load_file_git(path.clone(), cx);
+            // Already in a window of its own: bring that forward instead.
+            if self.detached.contains_key(path) {
+                return self.open_detached(path.clone(), cx);
             }
+            self.load_file(path.clone(), cx);
         }
         // A diff's file goes to its server too, so its lines can be looked up.
         if let TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) = &kind {
@@ -1678,7 +1704,48 @@ impl Workspace {
         };
         self.refresh_git(cx);
         self.focus_terminal(cx);
+        // Opened from a detached file (a jump to a definition, say): the tab is
+        // in the main window, so show that.
+        if let Some(main) = self.main_window.filter(|main| self.pointer_window.is_some_and(|w| w != *main)) {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, window, _| window.activate_window());
+            });
+        }
         cx.notify();
+    }
+    /// Read a file to show, as lines or as a picture, with its Git marks.
+    fn load_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(media) = media::kind(&path) {
+            // Kept so the file counts as open, but never read as text.
+            self.files.insert(path.clone(), Err("This file isn't text.".into()));
+            self.open_media(path, media, cx);
+        } else {
+            // Not read again while its editor holds it: that may not be saved.
+            if !self.edits.contains_key(&path) {
+                self.files.insert(path.clone(), read_lines(&path));
+            }
+            self.load_file_git(path, cx);
+        }
+    }
+    /// Drop what was read for `path` once neither a tab nor a window shows it,
+    /// and let its server forget it.
+    fn forget_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let shown = |p: &PathBuf| p == path;
+        if self.detached.contains_key(path) {
+            return;
+        }
+        if !self.tabs.iter().any(|t| matches!(&t.kind, TabKind::File(p) if shown(p))) {
+            // Saved first: saving reads the file back in.
+            self.let_go_of_edit(path, cx);
+            self.edits.remove(path);
+            self.files.remove(path);
+            self.media.remove(path);
+            self.file_git.remove(path);
+            self.hunks_open.remove(path);
+        }
+        if !self.tabs.iter().any(|t| matches!(&t.kind, TabKind::File(p) | TabKind::Diff(p) | TabKind::GitDiff(p, _) if shown(p))) {
+            self.lsp_close(path, cx);
+        }
     }
     /// Read an open file's gutter marks and blame off the main thread.
     pub(super) fn load_file_git(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -1713,9 +1780,7 @@ impl Workspace {
         let Some(end) = file.lines.len().checked_sub(1) else { return };
         let first = first.saturating_sub(1).min(end);
         let last = last.saturating_sub(1).clamp(first, end);
-        if let Some(scroll) = self.file_scroll.get(&path) {
-            scroll.scroll_to_item(self.file_list_index(&path, first), ScrollStrategy::Center);
-        }
+        self.reveal_line(&path, first, cx);
         self.flash = Some(Flash { path, rows: first..=last, at: std::time::Instant::now() });
         cx.notify();
     }
@@ -1761,22 +1826,24 @@ impl Workspace {
         if self.tabs.get(index).is_none_or(Tab::fixed) {
             return;
         }
+        if let TabKind::File(path) = &self.tabs[index].kind
+            && !self.detached.contains_key(path)
+            && self.needs_asking(path)
+            && let Some(main) = self.main_window
+        {
+            let id = self.tabs[index].id;
+            return self.ask_unsaved(path.clone(), main, move |s, cx| {
+                if let Some(i) = s.tabs.iter().position(|t| t.id == id) {
+                    s.close(i, cx);
+                }
+            }, cx);
+        }
         if let TabKind::Terminal(cwd) = &self.tabs[index].kind {
             self.terminals.remove(cwd);
         }
         let kind = self.tabs.remove(index).kind;
-        if let TabKind::File(path) = &kind {
-            self.files.remove(path);
-            self.media.remove(path);
-            self.file_scroll.remove(path);
-            self.file_git.remove(path);
-            self.hunks_open.remove(path);
-        }
-        // Its server forgets the file once no tab shows it.
-        if let TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) = &kind
-            && !self.tabs.iter().any(|t| matches!(&t.kind, TabKind::File(p) | TabKind::Diff(p) | TabKind::GitDiff(p, _) if p == path))
-        {
-            self.lsp_close(path, cx);
+        if let TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) = &kind {
+            self.forget_file(path, cx);
         }
         if self.active >= index {
             self.active = self.active.saturating_sub(1);
@@ -1966,13 +2033,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.popup_window = Some(window.window_handle());
         let menu = cx.new(|cx| Menu::new(build, search, px(width), window, cx));
         menu.update(cx, |m, cx| m.focus(window, cx));
         cx.subscribe_in(&menu, window, |s, _, _: &DismissEvent, window, cx| {
             s.popup = None;
             s.dismissed = s.popup_anchor.take().map(|a| (a, Instant::now()));
             // Back to where the menu was opened from.
-            if s.prefs_open {
+            if s.main_window.is_some_and(|main| main != window.window_handle()) {
+                // A detached file's window: back to its code.
+                s.focus.focus(window);
+            } else if s.prefs_open {
                 s.prefs_focus.focus(window);
             } else if s.renaming.is_some() {
                 // The menu's Rename item has just put the caret in the name field.
@@ -1987,10 +2058,13 @@ impl Workspace {
         .detach();
         self.popup_anchor = Some(anchor);
         self.popup_corner = corner;
+        let here = window.window_handle();
+        let painted_here = self.anchor_windows.borrow().get(anchor) == Some(&here);
         self.popup_position = self
             .anchors
             .borrow()
             .get(anchor)
+            .filter(|_| painted_here)
             .map(|b| match corner {
                 Corner::TopLeft => b.bottom_left() + point(px(0.), px(4.)),
                 Corner::TopRight => b.bottom_right() + point(px(0.), px(4.)),
@@ -2079,16 +2153,12 @@ impl Flash {
     }
 }
 
-/// An open file: its lines and, where a grammar fits, their syntax colours.
+/// An open file's text, as its editor holds it, and its lines as shown
+/// (tabs expanded), which positions from language servers are laid onto.
 pub struct FileView {
-    /// The text as read, which language servers count positions in.
+    /// What language servers count positions in.
     pub text: String,
     pub lines: Vec<SharedString>,
-    /// The longest line, which sets how far the view scrolls sideways.
-    pub longest: usize,
-    pub highlights: Option<syntax::Highlights>,
-    /// The indent step in columns, and how many indent guides each line has.
-    pub guides: (usize, Vec<u16>),
 }
 
 fn read_lines(path: &Path) -> Result<Rc<FileView>, SharedString> {
@@ -2097,11 +2167,7 @@ fn read_lines(path: &Path) -> Result<Rc<FileView>, SharedString> {
         return Err("This file is too large to show here.".into());
     }
     let text = std::fs::read_to_string(path).map_err(|_| SharedString::from("This file isn't text."))?;
-    let lines = syntax::lines(&text);
-    let highlights = syntax::language(&path.to_string_lossy()).and_then(|lang| syntax::highlight(lang, &lines));
-    let longest = lines.iter().enumerate().max_by_key(|(_, l)| l.chars().count()).map_or(0, |(i, _)| i);
-    let guides = syntax::indent_guides(&lines);
-    Ok(Rc::new(FileView { text, lines, longest, highlights, guides }))
+    Ok(Rc::new(FileView::from_text(text)))
 }
 
 impl Workspace {
@@ -2136,6 +2202,11 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::resizable::{h_resizable, resizable_panel};
+        self.main_window.get_or_insert(window.window_handle());
+        // The file showing gets its editor in this window.
+        if let Some(TabKind::File(path)) = self.tabs.get(self.active).map(|t| t.kind.clone()) {
+            self.ensure_editor(&path, window, cx);
+        }
         // With nothing focused, keys would stop at the window root; the workspace takes them instead.
         if window.focused(cx).is_none() {
             self.focus.focus(window);
@@ -2245,6 +2316,11 @@ impl Render for Workspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close(s.active, cx)))
+            .on_action(cx.listener(|s, _: &Save, _, cx| {
+                if let Some(TabKind::File(path)) = s.tabs.get(s.active).map(|t| t.kind.clone()) {
+                    s.save_edit(&path, cx);
+                }
+            }))
             .on_action(cx.listener(|s, _: &NextTab, _, cx| s.cycle(1, cx)))
             .on_action(cx.listener(|s, _: &PreviousTab, _, cx| s.cycle(-1, cx)))
             .on_action(cx.listener(|s, _: &ShowContext, _, cx| s.show_side(Side::Context, cx)))
@@ -2272,6 +2348,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &OpenFound, _, cx| s.open_found(cx)))
             .on_action(cx.listener(|s, _: &FoundUp, _, cx| s.file_find_step(-1, cx)))
             .on_action(cx.listener(|s, _: &FoundDown, _, cx| s.file_find_step(1, cx)))
+            .on_mouse_move(cx.listener(|s, _: &MouseMoveEvent, window, _| s.pointer_window = Some(window.window_handle())))
             // Letting go of ⌘ takes the link away from the word under the pointer.
             .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| s.lsp_modifiers(e.modifiers.platform, cx)))
             // Escape interrupts the agent, as the transcript says it will.
@@ -2309,6 +2386,18 @@ impl Render for Workspace {
                     return;
                 }
                 if key != "escape" {
+                    return;
+                }
+                // In an editor, Escape lets go of what's marked, a step at a
+                // time, and never stops the agent.
+                if s.editor_focused(window, cx) {
+                    if s.servers.hover.as_ref().is_some_and(|h| h.text.is_some()) {
+                        s.close_card(cx);
+                    } else if s.line_selection.take().is_some() || s.symbol.take().is_some() {
+                        cx.notify();
+                    } else if let Some(edit) = s.edits.values().find(|e| e.input.read(cx).focus_handle(cx).is_focused(window)) {
+                        edit.input.update(cx, |input, cx| input.unselect(window, cx));
+                    }
                     return;
                 }
                 if s.servers.hover.as_ref().is_some_and(|h| h.text.is_some()) {
@@ -2400,21 +2489,9 @@ impl Render for Workspace {
                 )
             })
             .when_some(self.new_project_view(cx), |root, view| root.child(view))
-            .when_some(self.lsp_overlay(cx), |root, overlay| root.child(overlay))
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
             .when_some(self.toast_view(cx), |root, toast| root.child(toast))
-            .when_some(self.popup.clone(), |root, menu| {
-                root.child(
-                    deferred(
-                        anchored()
-                            .anchor(self.popup_corner)
-                            .position(self.popup_position)
-                            .snap_to_window_with_margin(px(8.))
-                            .child(menu),
-                    )
-                    .with_priority(2),
-                )
-            })
+            .children(self.window_overlays(window.window_handle(), cx))
     }
 }
 

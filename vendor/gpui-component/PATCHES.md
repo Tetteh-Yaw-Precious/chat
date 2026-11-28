@@ -1,0 +1,51 @@
+# Chat's patches to gpui-component 0.5.0
+
+Vendored from crates.io 0.5.0 and used through `[patch.crates-io]` in the app's
+`Cargo.toml`. Everything else is upstream as published. Changes are marked
+`(chat)` in comments. To upgrade, copy the new release over this folder and
+re-apply the following.
+
+All of it serves the file pane, where the code editor replaces a read-only
+viewer and has to keep its features.
+
+## `src/input/decorations.rs` (new)
+
+`Decorations`, set by the app on `InputState::decorations`:
+
+- gutter slots left of the line numbers (`left`) and between them and the
+  text (`right`), an element per visible line;
+- blocks: rows drawn above a line that aren't text, with an element to draw them;
+- an element after one line's end (`line_end`);
+- line backgrounds and text styles over byte ranges;
+- `on_mouse`, a hook that sees presses and moves over the text first.
+
+## `src/input/text_wrapper.rs`
+
+`LineLayout::top_rows`: block rows above the line. They're counted in
+`size`, `position_for_index`, `closest_index_for_position` (presses over a
+block land on the line's first row), `index_for_position` and `paint`, so
+anything that stacks lines by their size accounts for them.
+
+## `src/input/element.rs`
+
+- Heights of lines outside the view, the visible range, and the scroll size
+  count block rows.
+- `layout_lines` sets `top_rows` from the decorations.
+- The line-number area is wider by the gutter slots. Numbers sit after the left
+  slot, and the active-line and number backgrounds start below a line's blocks.
+- `highlight_lines` merges the app's text styles.
+- `layout_decorations` lays out the app's elements in prepaint (so they scroll
+  and take clicks in the same frame), and paint draws them clipped to the editor.
+- Line backgrounds are painted with the active line's.
+
+## `src/input/indent.rs`
+
+Indent guides start below a line's blocks.
+
+## `src/input/state.rs`
+
+- `decorations` field.
+- Scrolling to an offset and mouse hit-testing count block rows.
+- `on_mouse_down` and `on_mouse_move` (without a button held) call the hook
+  first; if it takes the event the editor does nothing with it.
+- `selected_bytes`, `select_bytes`, `scroll_to_row` and `point_for_offset`.
