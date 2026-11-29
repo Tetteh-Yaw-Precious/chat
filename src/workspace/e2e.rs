@@ -1018,7 +1018,8 @@ fn decorates_the_editor(cx: &mut TestAppContext) {
     let rows = d.read(|s| s.line_selection.as_ref().map(|l| l.rows()));
     assert_eq!(rows, Some(2..=3));
     d.keys("cmd-l");
-    let mentions = d.read(|s| s.file_mentions.borrow().len());
+    let composer = d.read(|s| s.composer.clone());
+    let mentions = d.cx.update(|_, cx| composer.read(cx).chips().len());
     assert_eq!(mentions, 1, "the lines went to the composer");
     assert_eq!(d.active(), TabKind::Chat);
 
@@ -1044,6 +1045,88 @@ fn decorates_the_editor(cx: &mut TestAppContext) {
     d.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
     d.settle();
     assert_eq!(d.read(|s| s.popup_anchor), Some("code-menu"));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Blame's card stays while the pointer crosses over to it, and its hash
+/// opens the commit graph at that commit, with its files and their diffs.
+#[gpui::test]
+fn blame_leads_to_the_commit_graph(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let main_rs = project.join("src/main.rs");
+    let opened = main_rs.clone();
+    d.act(move |s, cx| s.open(TabKind::File(opened), cx));
+    let root = project.clone();
+    d.wait("Git's blame and status", 10, |d| d.read(|s| s.file_git.contains_key(&root.join("src/main.rs")) && s.repo_root_of(&root.join("src/main.rs")).is_some()));
+    // The cursor on a committed line: its blame shows after it.
+    d.click(0, 0, Modifiers::none());
+    let note = d.cx.debug_bounds("blame-note").expect("blame after the cursor's line");
+    d.cx.simulate_mouse_move(note.center(), None, Modifiers::none());
+    d.cx.executor().advance_clock(Duration::from_millis(400));
+    d.settle();
+    let card = d.cx.debug_bounds("blame-card").expect("the card opens on the note");
+    // Crossing over to it keeps it open.
+    d.cx.simulate_mouse_move(card.center(), None, Modifiers::none());
+    d.cx.executor().advance_clock(Duration::from_millis(600));
+    d.settle();
+    assert!(d.cx.debug_bounds("blame-card").is_some(), "the card stays under the pointer");
+    let sha = d.cx.debug_bounds("blame-card-sha").expect("the commit's hash");
+    d.cx.simulate_click(sha.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.active(), TabKind::Commits(project.clone()));
+    assert!(d.read(|s| s.blame_cards.card.is_none()), "the card goes");
+    let head = String::from_utf8(std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&project).output().unwrap().stdout).unwrap().trim().to_owned();
+    let root = project.clone();
+    d.wait("the commit's first file's diff", 10, |d| {
+        d.read(|s| {
+            let h = &s.histories[&root];
+            h.selected.as_deref() == Some(head.as_str()) && h.file.as_ref().is_some_and(|f| h.diffs.contains_key(&(head.clone(), f.clone())))
+        })
+    });
+    assert!(d.cx.debug_bounds("commit-row:0").is_some(), "the graph lists the commit");
+    // The root commit's files are all new: their diff is all additions.
+    let file = d.read(|s| s.histories[&project].file.clone().unwrap());
+    let source = LineSource::Commit(project.clone(), head.clone(), file);
+    let (old, new) = d.read(|s| s.diff_sides(&source).expect("text"));
+    assert!(old.is_empty() && !new.is_empty());
+    // A second click on the listed commit closes its detail.
+    let row = d.cx.debug_bounds("commit-row:0").unwrap();
+    d.cx.simulate_click(row.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.histories[&project].selected.clone()), None);
+
+    // A second commit on a branch of its own.
+    sh(&project, &["git", "checkout", "-qb", "side"]);
+    sh(&project, &["git", "-c", "user.name=Ada Lovelace", "-c", "user.email=ada@example.com", "commit", "-qam", "tune the engine"]);
+    sh(&project, &["git", "checkout", "-q", "-"]);
+    let root = project.clone();
+    d.act(move |s, cx| s.refresh_histories(cx));
+    d.wait("the new commit", 10, |d| d.read(|s| matches!(&s.histories[&root].log, Some(Ok(l)) if l.commits.len() == 2)));
+    assert!(d.read(|s| s.histories[&project].branches.contains(&"side".to_string())));
+    // Enter in the search picks the commit it finds.
+    let search = d.read(|s| s.history_search.clone());
+    d.cx.update(|window, cx| search.update(cx, |i, cx| i.set_value("engine", window, cx)));
+    d.act(|s, cx| s.next_commit_match(false, cx));
+    let side = String::from_utf8(std::process::Command::new("git").args(["rev-parse", "side"]).current_dir(&project).output().unwrap().stdout).unwrap().trim().to_owned();
+    assert_eq!(d.read(|s| s.histories[&project].selected.clone()), Some(side));
+    // One branch at a time: the side branch has both commits, HEAD's only the first.
+    let root = project.clone();
+    d.act(move |s, cx| s.pick_branch(&root, Some("side".into()), cx));
+    let root = project.clone();
+    d.wait("the branch's history", 10, |d| d.read(|s| matches!(&s.histories[&root].log, Some(Ok(l)) if l.commits.len() == 2)));
+    let root = project.clone();
+    d.act(move |s, cx| s.pick_branch(&root, Some("HEAD".into()), cx));
+    let root = project.clone();
+    d.wait("HEAD's history", 10, |d| d.read(|s| matches!(&s.histories[&root].log, Some(Ok(l)) if l.commits.len() == 1)));
+    // Fetching with no remotes is a quiet success.
+    let root = project.clone();
+    d.act(move |s, cx| s.fetch_history(&root, cx));
+    let root = project.clone();
+    d.wait("the fetch", 10, |d| d.read(|s| !s.histories[&root].fetching));
+    assert!(d.read(|s| s.git_errors.is_empty()), "nothing failed");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -1073,6 +1156,96 @@ fn typing_fills_the_composer(cx: &mut TestAppContext) {
     d.keys("cmd-v");
     let value = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
     assert_eq!(value, "hi there");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A chip in the composer is one piece: the caret steps over it, Backspace
+/// takes it whole, undo brings it back, and a copy pastes back as a chip.
+#[gpui::test]
+fn composer_chips_edit_as_one_piece(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let composer = d.read(|s| s.composer.clone());
+    d.cx.update(|window, cx| composer.update(cx, |c, cx| c.focus(window, cx)));
+    d.keys("s e e space");
+    let chip = super::mentions::path_mention(&project.join("src/main.rs"), Some(&project));
+    d.cx.update(|window, cx| d.ws.clone().update(cx, |s, cx| s.place_mention(chip, window, cx)));
+    d.keys("n o w");
+    d.settle();
+    let state = |d: &mut Driver| d.cx.update(|_, cx| {
+        let c = composer.read(cx);
+        (c.value().replace(super::composer::doc::OBJ, "#"), c.chips().len())
+    });
+    assert_eq!(state(&mut d), ("see # now".to_string(), 1));
+    let sent = d.cx.update(|_, cx| super::chat::replace_file_mentions(&composer.read(cx).content().trimmed(), super::chat::Mentions::Paths));
+    assert_eq!(sent, "see @src/main.rs now");
+
+    // Four steps back from the end land just after the chip; one more passes it.
+    d.keys("left left left left backspace");
+    assert_eq!(state(&mut d), ("see  now".to_string(), 0));
+    d.keys("cmd-z");
+    assert_eq!(state(&mut d), ("see # now".to_string(), 1));
+
+    // Word moves treat the chip as a word.
+    d.keys("cmd-right alt-left alt-left alt-shift-right");
+    let selected = d.cx.update(|_, cx| composer.read(cx).selected());
+    assert_eq!((selected.text.as_str(), selected.chips.len()), (super::composer::doc::OBJ_STR, 1), "the chip alone is selected");
+
+    // Copied with the rest of the text, it pastes back as a chip.
+    d.keys("cmd-a cmd-c cmd-right cmd-v");
+    assert_eq!(state(&mut d), ("see # nowsee # now".to_string(), 2));
+
+    // Picking from the @ menu with Enter adds a chip rather than sending.
+    d.cx.update(|window, cx| composer.update(cx, |c, cx| c.set_value("", window, cx)));
+    d.keys("@ u t i");
+    d.wait("the file index", 10, |d| d.read(|s| !s.mention_indexing && s.mention_index.is_some()));
+    d.settle();
+    d.keys("enter");
+    assert_eq!(state(&mut d), ("# ".to_string(), 1));
+    assert_eq!(d.cx.update(|_, cx| composer.read(cx).chips()[0].label.clone()), "util.rs");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Hovering an image's chip shows the picture; text chips show nothing, and
+/// moving off the chip puts it away.
+#[gpui::test]
+fn image_chips_preview_on_hover(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let picture = project.join("shot.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 40, 40, 255])).save(&picture).unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let composer = d.read(|s| s.composer.clone());
+    d.cx.update(|window, cx| composer.update(cx, |c, cx| c.focus(window, cx)));
+    let text = super::mentions::path_mention(&project.join("src/main.rs"), Some(&project));
+    let shot = super::mentions::path_mention(&picture, Some(&project));
+    assert_eq!(shot.image.as_deref(), Some(picture.as_path()));
+    assert!(text.image.is_none());
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| {
+        s.place_mention(text, window, cx);
+        s.place_mention(shot, window, cx);
+    }));
+    d.settle();
+    let at = |d: &mut Driver, i: usize| d.cx.update(|_, cx| composer.read(cx).chip_box(i)).expect("the chip was painted").center();
+    let previewing = |d: &mut Driver| d.cx.update(|_, cx| composer.read(cx).previewing());
+
+    let over_text = at(&mut d, 0);
+    d.cx.simulate_mouse_move(over_text, None, Modifiers::none());
+    d.settle();
+    assert_eq!(previewing(&mut d), None, "a source file has no preview");
+
+    let over_image = at(&mut d, 1);
+    d.cx.simulate_mouse_move(over_image, None, Modifiers::none());
+    d.settle();
+    assert_eq!(previewing(&mut d), Some(picture.clone()));
+
+    d.cx.simulate_mouse_move(over_image + gpui::point(px(0.), px(-200.)), None, Modifiers::none());
+    d.settle();
+    assert_eq!(previewing(&mut d), None, "leaving the composer hides it");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 

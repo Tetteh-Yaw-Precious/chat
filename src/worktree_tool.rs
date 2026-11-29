@@ -1,9 +1,10 @@
 //! Tools the agent can call to tell the app about its thread: which Git
 //! worktree it is working in for a project folder (`set_worktree`), and what
-//! the thread is called (`set_title`). The agent starts this binary again as a
-//! stdio MCP server (`chat --worktree-tool …`); a call is checked and passed to
-//! the running app over a Unix socket, so the Changes page and the thread list
-//! can follow the thread.
+//! the thread is called (`set_title`); and tools to use the browser tab beside
+//! the chat (`browser_*`). The agent starts this binary again as a stdio MCP
+//! server (`chat --worktree-tool …`); a call is checked and passed to the
+//! running app over a Unix socket. Reports are answered at once; browser calls
+//! wait for the app to answer.
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -34,7 +35,50 @@ pub struct Report {
 pub enum Message {
     Worktree(Report),
     Title { thread: usize, title: String },
+    /// Something to do in the thread's browser tab, answered with a [`BrowserReply`].
+    Browser { thread: usize, call: BrowserCall },
 }
+
+/// What an agent asks of its browser tab.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "call", rename_all = "snake_case")]
+pub enum BrowserCall {
+    /// Load a URL, a `localhost` port or a path in the project; in a new tab if asked.
+    Open { url: String, #[serde(default)] new_tab: bool },
+    Reload,
+    /// A picture of what shows, or of one element.
+    Screenshot { selector: Option<String> },
+    Console { #[serde(default)] errors_only: bool, #[serde(default)] clear: bool },
+    /// The body of an async function, run in the page.
+    Eval { script: String },
+    /// A new prototyping canvas in the project, opened in the browser tab.
+    CanvasCreate { name: String, platform: String },
+    /// A canvas, by name or path, opened in the browser tab.
+    CanvasOpen { canvas: String },
+    /// The board, or one screen at its frame's size.
+    CanvasScreenshot { canvas: Option<String>, artboard: Option<String> },
+}
+
+/// The app's answer to a browser call: text, and a PNG (base64) when there's a picture.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BrowserReply {
+    pub text: String,
+    pub image: Option<String>,
+    pub error: bool,
+}
+impl BrowserReply {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self { text: text.into(), ..Self::default() }
+    }
+    pub fn error(text: impl Into<String>) -> Self {
+        Self { text: text.into(), error: true, image: None }
+    }
+}
+
+/// Where the app answers a browser call.
+pub type Answer = std::sync::mpsc::Sender<BrowserReply>;
+/// How long a browser call may take before the agent is told it didn't finish.
+const BROWSER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 static SOCKET: OnceLock<PathBuf> = OnceLock::new();
 
@@ -43,31 +87,45 @@ pub fn socket() -> Option<&'static Path> {
     SOCKET.get().map(PathBuf::as_path)
 }
 
-/// Listen for reports; each arrives on `send`. Failing to listen leaves the
-/// tool out of new sessions and nothing else.
-pub fn listen(send: impl Fn(Message) + Send + 'static) -> std::io::Result<()> {
+/// Listen for reports; each arrives on `send`, with somewhere to answer when
+/// it's a browser call. Failing to listen leaves the tool out of new sessions
+/// and nothing else.
+pub fn listen(send: impl Fn(Message, Option<Answer>) + Send + Sync + 'static) -> std::io::Result<()> {
     let path = std::env::temp_dir().join(format!("chat-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     let _ = SOCKET.set(path);
+    let send = std::sync::Arc::new(send);
     std::thread::Builder::new().name("worktree-tool".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
-            let mut line = String::new();
-            let mut reader = BufReader::new(&stream);
-            if reader.read_line(&mut line).is_err() {
-                continue;
-            }
-            let reply = match serde_json::from_str::<Message>(&line) {
-                Ok(message) => {
-                    send(message);
-                    "ok\n"
-                }
-                Err(_) => "bad report\n",
-            };
-            let _ = (&stream).write_all(reply.as_bytes());
+            // A browser call can take a while: one thread each, so reports aren't held up.
+            let send = send.clone();
+            let _ = std::thread::Builder::new().name("worktree-tool-call".into()).spawn(move || answer(&stream, &*send));
         }
     })?;
     Ok(())
+}
+
+fn answer(stream: &UnixStream, send: &dyn Fn(Message, Option<Answer>)) {
+    let mut line = String::new();
+    if BufReader::new(stream).read_line(&mut line).is_err() {
+        return;
+    }
+    let reply = match serde_json::from_str::<Message>(&line) {
+        Ok(message @ Message::Browser { .. }) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            send(message, Some(tx));
+            let reply = rx.recv_timeout(BROWSER_WAIT).unwrap_or_else(|_| BrowserReply::error("The app didn't finish that in time."));
+            serde_json::to_string(&reply).unwrap_or_default() + "\n"
+        }
+        Ok(message) => {
+            send(message, None);
+            "ok\n".to_owned()
+        }
+        Err(_) => "bad report\n".to_owned(),
+    };
+    let mut stream = stream;
+    let _ = stream.write_all(reply.as_bytes());
 }
 
 /// Remove the socket as the app quits.
@@ -122,14 +180,135 @@ fn resolve(folders: &[PathBuf], folder: Option<&str>, worktree: &str) -> Result<
     Ok(Report { thread: 0, folder, worktree: (top != own).then_some(top) })
 }
 
-fn send(socket: &Path, message: &Message) -> Result<(), String> {
+/// Send one message and read the app's one-line answer.
+fn exchange(socket: &Path, message: &Message) -> Result<String, String> {
     let mut stream = UnixStream::connect(socket).map_err(|e| format!("The app isn't listening: {e}"))?;
     let mut line = serde_json::to_string(message).map_err(|e| e.to_string())?;
     line.push('\n');
     stream.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
     let mut reply = String::new();
     BufReader::new(&stream).read_line(&mut reply).map_err(|e| e.to_string())?;
+    Ok(reply)
+}
+
+fn send(socket: &Path, message: &Message) -> Result<(), String> {
+    let reply = exchange(socket, message)?;
     if reply.trim() == "ok" { Ok(()) } else { Err(reply.trim().to_owned()) }
+}
+
+fn send_browser(socket: &Path, thread: usize, call: BrowserCall) -> BrowserReply {
+    exchange(socket, &Message::Browser { thread, call })
+        .and_then(|reply| serde_json::from_str(&reply).map_err(|_| format!("The app answered oddly: {}", reply.trim())))
+        .unwrap_or_else(BrowserReply::error)
+}
+
+/// The browser tools, as the agent sees them.
+fn describe_browser() -> Vec<Value> {
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({"name": name, "description": description, "inputSchema": {"type": "object", "properties": properties, "required": required}})
+    };
+    vec![
+        tool(
+            "browser_open",
+            "Open a page in the browser tab beside the chat in the user's app, where the user sees it too. Use it to \
+             look at what you're building: a dev server (`localhost:5173` or `:5173`), a file in the project (a path, \
+             relative to the project or absolute), or any URL. Reuses this thread's browser tab unless `new_tab` is set. \
+             Waits for the page to load and says what loaded, with any console errors.",
+            json!({
+                "url": {"type": "string", "description": "A URL, `localhost:PORT`, `:PORT`, or a file path."},
+                "new_tab": {"type": "boolean", "description": "Open in a new tab instead of this thread's."}
+            }),
+            &["url"],
+        ),
+        tool("browser_reload", "Reload this thread's browser tab, for example after changing the files it shows, and wait for it to load.", json!({}), &[]),
+        tool(
+            "browser_screenshot",
+            "See this thread's browser tab as the user does: a picture of the visible page, or of one element (scrolled \
+             into view) when `selector` is given. Use it to check layout and styling after a change.",
+            json!({"selector": {"type": "string", "description": "A CSS selector for one element to picture."}}),
+            &[],
+        ),
+        tool(
+            "browser_console",
+            "Read the console output and uncaught errors of the page in this thread's browser tab, since it last loaded.",
+            json!({
+                "errors_only": {"type": "boolean", "description": "Only errors."},
+                "clear": {"type": "boolean", "description": "Forget the lines read, so the next call shows only new ones."}
+            }),
+            &[],
+        ),
+        tool(
+            "canvas_create",
+            "Start a prototyping canvas: a board of screens (artboards) the user sees beside the chat, like a design \
+             tool. Use it whenever the user asks for screens, mockups, a prototype or a design to look at. Makes \
+             .chat/canvases/<name>/ in the project with canvas.json, tokens.css and kit.css, opens it in the browser \
+             tab, and returns the framework to follow: read it before writing anything.",
+            json!({
+                "name": {"type": "string", "description": "A short name for what's designed, e.g. \"Recipe app\"."},
+                "platform": {"type": "string", "enum": ["mobile", "web"], "description": "A phone/tablet app, or a website/web app."}
+            }),
+            &["name", "platform"],
+        ),
+        tool(
+            "canvas_open",
+            "Open a prototyping canvas in the browser tab and report it: its screens in order, where each links, and \
+             problems to fix (missing files, broken links, unknown frames). Use it to continue work on a canvas and to \
+             check one after changing it.",
+            json!({"canvas": {"type": "string", "description": "The canvas's name, folder name, or path."}}),
+            &["canvas"],
+        ),
+        tool(
+            "canvas_screenshot",
+            "See a prototyping canvas: one screen exactly at its frame's size when `artboard` is given, or else the \
+             whole board with its flow arrows. Use it to check screens look right after writing them.",
+            json!({
+                "canvas": {"type": "string", "description": "The canvas's name or path; the one open in this thread's browser tab if left out."},
+                "artboard": {"type": "string", "description": "The id of one screen to picture."}
+            }),
+            &[],
+        ),
+        tool(
+            "browser_eval",
+            "Run JavaScript in the page in this thread's browser tab: query the DOM, click, fill in forms, read state. \
+             `script` is the body of an async function: `await` works, and what it `return`s comes back as JSON. \
+             Thrown errors come back as errors. It runs with the page's own access, so leave the user's \
+             signed-in sites alone unless they ask.",
+            json!({"script": {"type": "string", "description": "e.g. `document.querySelector('h1').click(); return document.title;`"}}),
+            &["script"],
+        ),
+    ]
+}
+
+/// A browser tool's call as the app takes it, or why the arguments won't do.
+fn browser_call(name: &str, args: &Value) -> Option<Result<BrowserCall, String>> {
+    let text = |key: &str| args[key].as_str().map(str::to_owned);
+    let flag = |key: &str| args[key].as_bool().unwrap_or(false);
+    Some(match name {
+        "browser_open" => text("url").map(|url| BrowserCall::Open { url, new_tab: flag("new_tab") }).ok_or_else(|| "`url` is required.".to_owned()),
+        "browser_reload" => Ok(BrowserCall::Reload),
+        "browser_screenshot" => Ok(BrowserCall::Screenshot { selector: text("selector").filter(|s| !s.trim().is_empty()) }),
+        "browser_console" => Ok(BrowserCall::Console { errors_only: flag("errors_only"), clear: flag("clear") }),
+        "browser_eval" => text("script").filter(|s| !s.trim().is_empty()).map(|script| BrowserCall::Eval { script }).ok_or_else(|| "`script` is required.".to_owned()),
+        "canvas_create" => match (text("name").filter(|n| !n.trim().is_empty()), text("platform")) {
+            (Some(name), Some(platform)) if platform == "mobile" || platform == "web" => Ok(BrowserCall::CanvasCreate { name, platform }),
+            (None, _) => Err("`name` is required.".to_owned()),
+            _ => Err("`platform` must be \"mobile\" or \"web\".".to_owned()),
+        },
+        "canvas_open" => text("canvas").filter(|c| !c.trim().is_empty()).map(|canvas| BrowserCall::CanvasOpen { canvas }).ok_or_else(|| "`canvas` is required.".to_owned()),
+        "canvas_screenshot" => Ok(BrowserCall::CanvasScreenshot {
+            canvas: text("canvas").filter(|c| !c.trim().is_empty()),
+            artboard: text("artboard").filter(|a| !a.trim().is_empty()),
+        }),
+        _ => return None,
+    })
+}
+
+fn browser_result(reply: BrowserReply) -> Value {
+    let mut content = vec![json!({"type": "text", "text": reply.text})];
+    if let Some(data) = reply.image {
+        content.push(json!({"type": "image", "data": data, "mimeType": "image/png"}));
+    }
+    json!({"content": content, "isError": reply.error})
 }
 
 /// A title as the agent gave it, on one line and not too long.
@@ -194,7 +373,16 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
             if !folders.is_empty() {
                 tools.push(describe());
             }
+            tools.extend(describe_browser());
             json!({"tools": tools})
+        }
+        "tools/call" if message["params"]["name"].as_str().is_some_and(|n| n.starts_with("browser_") || n.starts_with("canvas_")) => {
+            let name = message["params"]["name"].as_str().unwrap_or_default();
+            match browser_call(name, &message["params"]["arguments"]) {
+                Some(Ok(call)) => browser_result(send_browser(socket, thread, call)),
+                Some(Err(why)) => tool_result(Err(why)),
+                None => tool_result(Err(format!("Unknown tool {name}."))),
+            }
         }
         "tools/call" if message["params"]["name"] == TITLE_TOOL => {
             let outcome = match message["params"]["arguments"]["title"].as_str() {
@@ -299,13 +487,56 @@ mod tests {
         assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), Path::new("/nope"), 1, &folders).is_none());
         let list = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), Path::new("/nope"), 1, &folders).unwrap();
         let names: Vec<_> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
-        assert_eq!(names, [TITLE_TOOL, TOOL]);
+        assert_eq!(
+            names,
+            [TITLE_TOOL, TOOL, "browser_open", "browser_reload", "browser_screenshot", "browser_console", "canvas_create", "canvas_open", "canvas_screenshot", "browser_eval"]
+        );
         let bare = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), Path::new("/nope"), 1, &[]).unwrap();
-        assert_eq!(bare["result"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(bare["result"]["tools"].as_array().unwrap().len(), 9);
         let call = handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": TOOL, "arguments": {}}}), Path::new("/nope"), 1, &folders).unwrap();
         assert_eq!(call["result"]["isError"], true);
         let call = handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": TITLE_TOOL, "arguments": {"title": "  "}}}), Path::new("/nope"), 1, &folders).unwrap();
         assert_eq!(call["result"]["isError"], true);
+    }
+
+    #[test]
+    fn reads_browser_calls() {
+        assert_eq!(browser_call("browser_open", &json!({"url": ":5173"})), Some(Ok(BrowserCall::Open { url: ":5173".into(), new_tab: false })));
+        assert!(matches!(browser_call("browser_open", &json!({})), Some(Err(_))));
+        assert_eq!(browser_call("browser_screenshot", &json!({"selector": " "})), Some(Ok(BrowserCall::Screenshot { selector: None })));
+        assert!(matches!(browser_call("browser_eval", &json!({"script": ""})), Some(Err(_))));
+        assert_eq!(browser_call("browser_nope", &json!({})), None);
+        assert_eq!(
+            browser_call("canvas_create", &json!({"name": "Recipes", "platform": "web"})),
+            Some(Ok(BrowserCall::CanvasCreate { name: "Recipes".into(), platform: "web".into() }))
+        );
+        assert!(matches!(browser_call("canvas_create", &json!({"name": "Recipes", "platform": "watch"})), Some(Err(_))));
+        assert_eq!(browser_call("canvas_screenshot", &json!({"artboard": "home"})), Some(Ok(BrowserCall::CanvasScreenshot { canvas: None, artboard: Some("home".into()) })));
+        // What crosses the socket reads back the same.
+        let message = Message::Browser { thread: 3, call: BrowserCall::Console { errors_only: true, clear: false } };
+        assert_eq!(serde_json::from_str::<Message>(&serde_json::to_string(&message).unwrap()).unwrap(), message);
+    }
+
+    #[test]
+    fn browser_calls_wait_for_the_app() {
+        let socket = std::env::temp_dir().join(format!("chat-bt-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        // A stand-in app: answers a browser call with a picture, a report with ok.
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(2) {
+                answer(&stream, &|message, reply| {
+                    if let (Message::Browser { call: BrowserCall::Screenshot { .. }, .. }, Some(reply)) = (message, reply) {
+                        let _ = reply.send(BrowserReply { text: "Looks fine.".into(), image: Some("iVBOR".into()), error: false });
+                    }
+                });
+            }
+        });
+        let result = handle(&json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "browser_screenshot", "arguments": {}}}), &socket, 1, &[]).unwrap();
+        assert_eq!(result["result"]["content"][0]["text"], "Looks fine.");
+        assert_eq!(result["result"]["content"][1], json!({"type": "image", "data": "iVBOR", "mimeType": "image/png"}));
+        assert_eq!(send(&socket, &Message::Title { thread: 1, title: "x".into() }), Ok(()));
+        let _ = std::fs::remove_file(socket);
     }
 
     #[test]

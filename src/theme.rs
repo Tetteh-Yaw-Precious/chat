@@ -37,6 +37,8 @@ pub struct Palette {
     /// Work in progress: a project whose agent is running.
     pub orange: u32,
     pub red: u32,
+    /// Slash commands in the composer.
+    pub pink: u32,
     pub selected: u32,
     pub hover: u32,
     pub primary_text: u32,
@@ -59,6 +61,11 @@ pub struct Palette {
 impl Global for Palette {}
 
 impl Palette {
+    /// A palette without the app's settings, for tests of what's drawn with it.
+    #[cfg(test)]
+    pub fn for_tests(dark: bool) -> Self {
+        Self::new(dark)
+    }
     fn new(dark: bool) -> Self {
         if dark {
             Self {
@@ -77,6 +84,7 @@ impl Palette {
                 amber: 0xe5c07b,
                 orange: 0xf0883e,
                 red: 0xe06c75,
+                pink: 0xf472b6,
                 selected: 0x2f3d52,
                 hover: 0x33373f,
                 primary_text: 0x1e2127,
@@ -112,6 +120,7 @@ impl Palette {
                 amber: 0xa86a00,
                 orange: 0xd9620f,
                 red: 0xc2414b,
+                pink: 0xdb2777,
                 selected: 0xe2e8f1,
                 hover: 0xebebed,
                 primary_text: 0xffffff,

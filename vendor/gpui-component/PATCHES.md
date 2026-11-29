@@ -5,8 +5,8 @@ Vendored from crates.io 0.5.0 and used through `[patch.crates-io]` in the app's
 `(chat)` in comments. To upgrade, copy the new release over this folder and
 re-apply the following.
 
-All of it serves the file pane, where the code editor replaces a read-only
-viewer and has to keep its features.
+Most of it serves the file pane, where the code editor replaces a read-only
+viewer and has to keep its features; the last section is for the browser tab.
 
 ## `src/input/decorations.rs` (new)
 
@@ -49,3 +49,15 @@ Indent guides start below a line's blocks.
 - `on_mouse_down` and `on_mouse_move` (without a button held) call the hook
   first; if it takes the event the editor does nothing with it.
 - `selected_bytes`, `select_bytes`, `scroll_to_row` and `point_for_offset`.
+
+## `src/webview.rs`
+
+The browser tab's native view gets its edges rounded inward to whole device
+pixels in `prepaint`, so a fractional panel width can't make it cover the
+pixel of whatever is beside it.
+
+## `src/lib.rs`
+
+`actions` is public, so the chat composer (its own text element) can handle
+`SelectLeft`, `SelectRight`, `SelectUp` and `SelectDown`, which the input's
+key bindings dispatch from there.

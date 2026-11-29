@@ -178,7 +178,7 @@ const MAX_ROWS: usize = 300;
 impl Workspace {
     /// Keep what a failed Git command printed for the output tab, refresh the
     /// tab if it's open, and say so in a toast rather than in the panel.
-    fn git_failed(&mut self, folder: PathBuf, what: &'static str, output: String, cx: &mut Context<Self>) {
+    pub(super) fn git_failed(&mut self, folder: PathBuf, what: &'static str, output: String, cx: &mut Context<Self>) {
         let failure = super::toast::GitFailure::new(what, output);
         let detail = failure.summary();
         self.git_errors.insert(folder.clone(), failure);
@@ -338,8 +338,9 @@ impl Workspace {
                 s.sync_git_watch();
                 // The same events add and remove files in the Files page.
                 s.refresh_listings(cx);
-                // Commits and edits move open files' marks and blame.
+                // Commits and edits move open files' marks and blame, and history.
                 s.diff_blame.borrow_mut().clear();
+                s.refresh_histories(cx);
                 for path in s.files.keys().cloned().collect::<Vec<_>>() {
                     s.load_file_git(path, cx);
                 }
@@ -1264,17 +1265,26 @@ impl Workspace {
                     })
             );
         // The last commit, with a way to take it back while it is still local.
+        let root = snapshot.root.clone();
         let footer = last.map(|last| {
             let undoable = !self.git_busy && !pushed;
             row()
                 .flex_shrink_0()
                 .h(px(34.))
-                .pl(px(14.))
+                .pl(px(6.))
                 .pr(px(8.))
-                .gap(px(6.))
+                .gap(px(4.))
                 .border_t_1()
                 .border_color(rgb(colors.border))
                 .bg(rgb(colors.panel))
+                .child(
+                    Button::new("show-history")
+                        .icon(Glyph::Graph)
+                        .ghost()
+                        .small()
+                        .tooltip("Commit graph")
+                        .on_click(cx.listener(move |s, _, _, cx| s.open_history(root.clone(), cx))),
+                )
                 .child(
                     div()
                         .id("last-commit")

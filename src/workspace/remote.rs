@@ -535,7 +535,7 @@ impl Workspace {
                     return self.remote_send(conn, json!({"type": "error", "message": "That project isn't open on the Mac."}));
                 };
                 self.next_thread += 1;
-                let agent = self.settings.agent;
+                let agent = self.starting_agent(p);
                 let mut thread = Thread::new(self.next_thread, agent);
                 thread.picks = self.starting_picks(p, agent);
                 let id = thread.id;

@@ -20,29 +20,32 @@ impl Workspace {
         .detach();
     }
 
-    fn command_matches<'a>(&'a self, window: &Window, cx: &App) -> Vec<&'a (String, String)> {
+    /// The agent's commands and the app's own that start with what's typed.
+    fn command_matches(&self, window: &Window, cx: &App) -> Vec<(String, String)> {
         let input = self.composer.read(cx);
         if self.commands_dismissed
             || self.popup.is_some()
-            || !input.focus_handle(cx).is_focused(window)
+            || !input.is_focused(window)
         {
             return vec![];
         }
-        let text = input.value();
-        let Some(prefix) = command_prefix(&text, input.cursor()) else {
+        let Some(prefix) = command_prefix(input.value(), input.cursor()) else {
             return vec![];
         };
         let prefix = prefix.to_lowercase();
-        self.current_thread()
-            .into_iter()
-            .flat_map(|t| &t.commands)
+        let Some(thread) = self.current_thread() else { return vec![] };
+        // The app's own: expanded when sent, so any agent understands them.
+        let app = [(crate::canvas::COMMAND.to_string(), crate::canvas::COMMAND_SUMMARY.to_string())];
+        app.into_iter()
+            .filter(|(name, _)| !thread.commands.iter().any(|(n, _)| n == name))
+            .chain(thread.commands.iter().cloned())
             .filter(|(name, _)| name.to_lowercase().starts_with(&prefix))
             .collect()
     }
 
     fn fill_command(&self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |input, cx| {
-            let draft = input.value();
+            let draft = input.value().to_string();
             let end = draft.find(char::is_whitespace).unwrap_or(draft.len());
             // Include the separator in the edit so the cursor lands where arguments begin.
             let separator = draft[end..].chars().next();
@@ -50,12 +53,7 @@ impl Workspace {
                 Some(c) => (end + c.len_utf8(), c),
                 None => (end, ' '),
             };
-            input.replace_text_in_range(
-                Some(0..draft[..end].encode_utf16().count()),
-                &format!("/{name}{separator}"),
-                window,
-                cx,
-            );
+            input.replace(0..end, super::composer::Draft::plain(&format!("/{name}{separator}")), cx);
             input.focus(window, cx);
         });
     }
@@ -91,6 +89,20 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        // Let the composer know the commands, to show a typed one in pink.
+        let names: Vec<String> = self
+            .current_thread()
+            .map(|t| {
+                std::iter::once(crate::canvas::COMMAND.to_string())
+                    .chain(t.commands.iter().map(|(n, _)| n.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.composer.update(cx, |c, _| {
+            if c.commands != names {
+                c.commands = names;
+            }
+        });
         let matches = self.command_matches(window, cx);
         if matches.is_empty() {
             return composer;
@@ -158,6 +170,8 @@ impl Workspace {
                     s.accept_command(w, cx);
                 }
             }))
+            // Enter is bound to sending in the composer: with the menu open it picks instead.
+            .capture_action(cx.listener(|s, _: &Submit, w, cx| s.accept_command(w, cx)))
             .capture_action(cx.listener(|s, _: &IndentInline, w, cx| s.accept_command(w, cx)))
             .capture_action(cx.listener(|s, _: &Escape, _, cx| {
                 s.commands_dismissed = true;

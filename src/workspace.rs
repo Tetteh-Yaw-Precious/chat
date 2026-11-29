@@ -1,7 +1,13 @@
 //! The window's state: which project and thread are showing, the open tabs and
 //! the panels around them. Views live in the submodules.
+mod browser;
+mod browser_agent;
+mod canvas_view;
+mod dev_servers;
+mod served;
 mod chat;
 mod commands;
+mod composer;
 mod dashboard;
 mod detached;
 mod editing;
@@ -25,6 +31,7 @@ mod symbols;
 mod lsp;
 mod servers;
 mod git_panel;
+mod history;
 mod syntax;
 mod terminal;
 mod toast;
@@ -70,6 +77,7 @@ actions!(
         ShowChanges,
         ShowFiles,
         OpenTerminal,
+        OpenBrowser,
         OpenPreferences,
         AddToChat,
         GoToDefinition,
@@ -109,6 +117,10 @@ pub enum TabKind {
     ServerLog(String, PathBuf),
     /// What the last failed Git command in a folder printed.
     GitOutput(PathBuf),
+    /// A web page, by its tab's id: several can be open at once.
+    Browser(usize),
+    /// A repository's commit graph, by its root.
+    Commits(PathBuf),
 }
 
 pub struct Tab {
@@ -179,9 +191,9 @@ pub struct Entry {
     pub ignored: bool,
 }
 
-#[derive(Clone)]
+/// A chip in the composer: a file, folder, symbol or snippet.
+#[derive(Clone, Debug, PartialEq)]
 struct FileMention {
-    token: String,
     label: String,
     /// What the agent receives in the mention's place: a path, or a snippet.
     sent: String,
@@ -189,6 +201,9 @@ struct FileMention {
     reference: String,
     /// The icon drawn in the chip, by kind of file.
     icon: SharedString,
+    /// A picture to show while the chip is hovered: an image file, or a
+    /// page annotation's screenshot.
+    image: Option<PathBuf>,
 }
 
 /// Folders that are never worth walking into.
@@ -242,12 +257,27 @@ pub struct Workspace {
     cursor_line: HashMap<panes::LineSource, usize>,
     /// Blame for each diff pane's two sides, read in the background.
     diff_blame: RefCell<HashMap<panes::LineSource, panes::DiffBlame>>,
+    /// Each repository's commit graph, by root, once its tab has been opened.
+    histories: HashMap<PathBuf, history::History>,
+    /// The card over a hovered blame note.
+    blame_cards: history::BlameCards,
+    /// Finds commits in the commit graph.
+    history_search: Entity<InputState>,
+    /// Commit authors' pictures, for those GitHub knows.
+    avatars: history::Avatars,
     /// File views show who last changed the cursor's line.
     show_blame: bool,
     /// Lines a link jumped to, lit briefly so the eye finds them.
     flash: Option<Flash>,
     /// The project's shells, by the folder each started in.
     terminals: Terminals,
+    /// Open web pages, by their tab's id. Pages of projects not showing
+    /// stay here, hidden, so they keep their state.
+    browsers: browser::Browsers,
+    /// Each project's prototyping canvases, by its folder, re-read as agents make them.
+    prototypes: HashMap<Option<PathBuf>, Vec<browser::CanvasEntry>>,
+    /// The browser tab each thread's agent works in, by thread id.
+    agent_browsers: HashMap<usize, usize>,
     /// Projects not showing, by index, as they were left.
     views: HashMap<usize, ProjectView>,
     thread_search: Entity<InputState>,
@@ -264,10 +294,8 @@ pub struct Workspace {
     thread_hits: Option<search::Results>,
     /// The search under way: for which project and query.
     thread_searching: Option<(usize, String, Task<()>)>,
-    composer: Entity<InputState>,
-    /// Dropped files displayed as basename chips in the composer. Their paths
-    /// are substituted only in the prompt sent to the agent.
-    file_mentions: Rc<RefCell<Vec<FileMention>>>,
+    /// The message being written, its files and snippets as chips.
+    composer: Entity<composer::Composer>,
     command_index: usize,
     command_scroll: ScrollHandle,
     thread_scroll: ScrollHandle,
@@ -398,7 +426,7 @@ pub struct Workspace {
     /// The thread the composer's text belongs to, and what other threads had
     /// typed when they were left: text and the files mentioned in it.
     draft_owner: Option<usize>,
-    drafts: HashMap<usize, (String, Vec<FileMention>)>,
+    drafts: HashMap<usize, composer::Draft>,
     restore_draft: bool,
     /// A project's commit message and thread search, kept while it isn't showing.
     project_inputs: HashMap<usize, (String, String)>,
@@ -464,17 +492,7 @@ enum GitRunning {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let thread_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads…"));
-        let file_mentions = Rc::new(RefCell::new(Vec::new()));
-        let composer_mentions = file_mentions.clone();
-        let composer = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
-                .auto_grow(2, 12)
-                .placeholder("Ask for a change, or how something works…")
-        });
-        composer.update(cx, |input, _| {
-            input.lsp.document_color_provider = Some(Rc::new(chat::FileMentionColors::new(composer_mentions)));
-        });
+        let composer = cx.new(|cx| composer::Composer::new(window, cx).rows(2, 12).placeholder("Ask for a change, or how something works…"));
         cx.observe(&thread_search, |s, _, cx| {
             s.search_threads(cx);
             cx.notify();
@@ -493,6 +511,13 @@ impl Workspace {
             if let gpui_component::input::InputEvent::Change = e {
                 s.file_query_changed(cx);
             }
+        })
+        .detach();
+        let history_search = cx.new(|cx| InputState::new(window, cx).placeholder("Find commits"));
+        cx.subscribe(&history_search, |s, _, e: &gpui_component::input::InputEvent, cx| match e {
+            gpui_component::input::InputEvent::Change => cx.notify(),
+            gpui_component::input::InputEvent::PressEnter { secondary } => s.next_commit_match(*secondary, cx),
+            _ => {}
         })
         .detach();
         let prefs_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
@@ -545,9 +570,16 @@ impl Workspace {
             hunks_open: HashMap::new(),
             cursor_line: HashMap::new(),
             diff_blame: RefCell::new(HashMap::new()),
+            histories: HashMap::new(),
+            blame_cards: Default::default(),
+            history_search,
+            avatars: Default::default(),
             show_blame: true,
             flash: None,
             terminals: HashMap::new(),
+            browsers: HashMap::new(),
+            agent_browsers: HashMap::new(),
+            prototypes: HashMap::new(),
             views: HashMap::new(),
             thread_search,
             thread_find,
@@ -559,7 +591,6 @@ impl Workspace {
             thread_hits: None,
             thread_searching: None,
             composer,
-            file_mentions,
             command_index: 0,
             tabs_scroll: ScrollHandle::new(),
             tab_in_view: std::cell::Cell::new(None),
@@ -697,6 +728,7 @@ impl Workspace {
         );
         // Before any agent starts, so each one is offered the worktree tool.
         workspace.listen_for_worktrees(cx);
+        workspace.watch_prototypes(cx);
         // Reopen where things were left: the project's latest thread.
         if workspace.current_project().threads.is_empty() {
             workspace.start_thread(cx);
@@ -804,11 +836,11 @@ impl Workspace {
     /// Put the composer's text away for the thread it belongs to.
     fn stash_draft(&mut self, cx: &App) {
         let Some(owner) = self.draft_owner else { return };
-        let text = self.composer.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        let draft = self.composer.read(cx).content().clone();
+        if draft.text.trim().is_empty() {
             self.drafts.remove(&owner);
         } else {
-            self.drafts.insert(owner, (text, self.file_mentions.borrow().clone()));
+            self.drafts.insert(owner, draft);
         }
     }
     /// Look through the threads' contents for the search query, off the main
@@ -918,7 +950,7 @@ impl Workspace {
             return self.select_thread(blank, cx);
         }
         self.next_thread += 1;
-        let mut thread = Thread::new(self.next_thread, self.settings.agent);
+        let mut thread = Thread::new(self.next_thread, self.starting_agent(self.project));
         thread.picks = self.starting_picks(self.project, thread.agent);
         self.projects[self.project].threads.insert(0, thread);
         self.select_thread(0, cx);
@@ -933,6 +965,7 @@ impl Workspace {
         // Picks go with their project.
         let kept: Vec<PathBuf> = self.projects.iter().map(|p| PathBuf::from(p.key())).collect();
         self.settings.project_picks.retain(|path, _| kept.contains(path));
+        self.settings.project_agents.retain(|path, _| kept.contains(path));
         let _ = self.settings.save();
     }
     /// Add folders to a project. Its agents are told about them from their next session on.
@@ -1117,18 +1150,22 @@ impl Workspace {
     /// Take reports from agents' tools as they come.
     fn listen_for_worktrees(&mut self, cx: &mut Context<Self>) {
         let (tx, mut reports) = futures::channel::mpsc::unbounded();
-        if crate::worktree_tool::listen(move |report| {
-            let _ = tx.unbounded_send(report);
+        if crate::worktree_tool::listen(move |report, answer| {
+            let _ = tx.unbounded_send((report, answer));
         })
         .is_err()
         {
             return;
         }
         cx.spawn(async move |this, cx| {
-            while let Some(report) = reports.next().await {
+            while let Some((report, answer)) = reports.next().await {
                 let handled = this.update(cx, |s, cx| match report {
                     crate::worktree_tool::Message::Worktree(report) => s.on_worktree(report, cx),
                     crate::worktree_tool::Message::Title { thread, title } => s.on_title(thread, title, cx),
+                    crate::worktree_tool::Message::Browser { thread, call } => match answer {
+                        Some(answer) => s.on_browser_call(thread, call, answer, cx),
+                        None => {}
+                    },
                 });
                 if handled.is_err() {
                     break;
@@ -1351,6 +1388,10 @@ impl Workspace {
     /// a turn runs, since the old agent is still at work.
     fn set_agent(&mut self, agent: usize, cx: &mut Context<Self>) {
         self.settings.agent = agent;
+        if let Some(name) = self.settings.agents.get(agent).map(|a| a.name.clone()) {
+            let key = self.picks_key(self.project);
+            self.settings.project_agents.insert(key, name);
+        }
         let _ = self.settings.save();
         let (project, index) = (self.project, self.thread);
         let picks = self.starting_picks(project, agent);
@@ -1392,6 +1433,24 @@ impl Workspace {
     /// Where a project's picks are filed in settings.
     fn picks_key(&self, project: usize) -> PathBuf {
         PathBuf::from(self.projects[project].key())
+    }
+    /// The agent a new thread in `project` starts with: the one last picked
+    /// there, else the one its latest thread used, else the last picked anywhere.
+    fn starting_agent(&self, project: usize) -> usize {
+        let agents = &self.settings.agents;
+        self.settings
+            .project_agents
+            .get(&self.picks_key(project))
+            .and_then(|name| agents.iter().position(|a| &a.name == name))
+            .or_else(|| {
+                self.projects[project]
+                    .threads
+                    .iter()
+                    .filter(|t| !t.is_blank() && t.agent < agents.len())
+                    .max_by_key(|t| t.active_at.or(t.created_at))
+                    .map(|t| t.agent)
+            })
+            .unwrap_or(self.settings.agent)
     }
     /// The model and effort a new thread in `project` starts on: those last
     /// picked there, else what the agent began on before any pick, if it keeps
@@ -1646,12 +1705,10 @@ impl Workspace {
     /// Send the composer's text, either steering the active turn or queueing a
     /// follow-up according to the saved preference.
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.composer.read(cx).value();
-        let mentions = self.file_mentions.borrow();
-        let title = chat::replace_file_mentions(draft.trim(), &mentions, chat::Mentions::Names);
-        let shown = chat::replace_file_mentions(draft.trim(), &mentions, chat::Mentions::Chips);
-        let text = chat::replace_file_mentions(draft.trim(), &mentions, chat::Mentions::Paths);
-        drop(mentions);
+        let draft = self.composer.read(cx).content().trimmed();
+        let title = chat::replace_file_mentions(&draft, chat::Mentions::Names);
+        let shown = chat::replace_file_mentions(&draft, chat::Mentions::Chips);
+        let text = chat::replace_file_mentions(&draft, chat::Mentions::Paths);
         let (project, index) = (self.project, self.thread);
         let mode = self.settings.follow_up_mode;
         let Some(thread) = self.current_thread() else {
@@ -1663,6 +1720,11 @@ impl Workspace {
         } else {
             (shown, text)
         };
+        // The app's own commands: what they stand for goes to the agent, what
+        // was typed stays in the transcript.
+        // (An agent's own command of the same name is left to the agent.)
+        let ours = !thread.commands.iter().any(|(name, _)| name == crate::canvas::COMMAND);
+        let text = ours.then(|| crate::canvas::expand_command(&text)).flatten().unwrap_or(text);
         if text.is_empty() {
             return;
         }
@@ -1674,8 +1736,8 @@ impl Workspace {
             thread.title = title.lines().next().unwrap_or_default().to_string().into();
         }
         thread.submit(shown, text, mode == FollowUpMode::Steer);
-        self.file_mentions.borrow_mut().clear();
         self.clear_composer = true;
+        self.clear_browser_notes(cx);
         self.active = 0;
         self.follow = true;
         self.transcript.scroll_to_bottom();
@@ -1849,6 +1911,9 @@ impl Workspace {
         }
         if let TabKind::Terminal(cwd) = &self.tabs[index].kind {
             self.terminals.remove(cwd);
+        }
+        if let TabKind::Browser(id) = &self.tabs[index].kind {
+            self.browsers.remove(id);
         }
         let kind = self.tabs.remove(index).kind;
         if let TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) = &kind {
@@ -2212,6 +2277,9 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::resizable::{h_resizable, resizable_panel};
         self.main_window.get_or_insert(window.window_handle());
+        if self.main_window == Some(window.window_handle()) {
+            self.sync_browsers(cx);
+        }
         // The file showing gets its editor in this window.
         if let Some(TabKind::File(path)) = self.tabs.get(self.active).map(|t| t.kind.clone()) {
             self.ensure_editor(&path, window, cx);
@@ -2223,7 +2291,7 @@ impl Render for Workspace {
         self.prepare_ask_inputs(window, cx);
         if std::mem::take(&mut self.focus_ask) {
             // Not while a message is being typed: the card can wait for a click or Tab.
-            let typing = self.composer.read(cx).focus_handle(cx).is_focused(window) && !self.composer.read(cx).value().trim().is_empty();
+            let typing = self.composer.read(cx).is_focused(window) && !self.composer.read(cx).value().trim().is_empty();
             if !typing && let Some((thread, ask)) = self.waiting_ask().map(|(t, a)| (t, a.id)) {
                 self.ask_cursor = Some((thread, ask, 0, 0));
                 self.ask_cursor_start(window, cx);
@@ -2233,9 +2301,8 @@ impl Render for Workspace {
             self.composer.update(cx, |s, cx| s.set_value("", window, cx));
         }
         if std::mem::take(&mut self.restore_draft) {
-            let (text, mentions) = self.draft_owner.and_then(|o| self.drafts.remove(&o)).unwrap_or_default();
-            *self.file_mentions.borrow_mut() = mentions;
-            self.composer.update(cx, |s, cx| s.set_value(text, window, cx));
+            let draft = self.draft_owner.and_then(|o| self.drafts.remove(&o)).unwrap_or_default();
+            self.composer.update(cx, |s, cx| s.set_content(draft, cx));
         }
         if std::mem::take(&mut self.restore_project_inputs) {
             let (commit, search) = self.project_inputs.remove(&self.project).unwrap_or_default();
@@ -2336,6 +2403,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &ShowChanges, _, cx| s.show_side(Side::Changes, cx)))
             .on_action(cx.listener(|s, _: &ShowFiles, _, cx| s.show_side(Side::Files, cx)))
             .on_action(cx.listener(|s, _: &OpenTerminal, window, cx| s.open_terminal(window, cx)))
+            .on_action(cx.listener(|s, _: &OpenBrowser, window, cx| {
+                s.open_browser(None, window, cx);
+            }))
             .on_action(cx.listener(Self::open_prefs))
             .on_action(cx.listener(|s, _: &GoToDefinition, window, cx| s.go_to_definition(window, cx)))
             .on_action(cx.listener(|s, _: &FindReferences, window, cx| s.find_references(window, cx)))

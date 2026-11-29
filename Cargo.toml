@@ -7,9 +7,10 @@ description = "A native GPUI agent IDE: projects, threads, and a tabbed workspac
 
 [dependencies]
 gpui = "=0.2.2"
-gpui-component = { version = "=0.5.0", features = ["tree-sitter-languages"] }
+gpui-component = { version = "=0.5.0", features = ["tree-sitter-languages", "webview"] }
 gpui-component-assets = "=0.5.0"
 similar = "2"
+unicode-segmentation = "1"
 markdown = "=1.0.0"
 agent-client-protocol = { version = "5.5", features = ["process", "unstable_end_turn_token_usage"] }
 anyhow = "1"
@@ -23,6 +24,7 @@ notify = "7"
 ignore = "0.4"
 base64 = "0.22"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+imagesize = "0.13"
 image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 iroh = "1.5"
 sha2 = "0.10"
@@ -31,12 +33,20 @@ hex = "0.4"
 data-encoding = "2"
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "io-util", "macros", "fs"] }
+wry = { package = "lb-wry", version = "0.53.3" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 block = "0.1"
 cocoa = "0.26"
 objc = "0.2"
+# The browser tab's snapshots, through the same bindings wry uses.
+objc2 = "0.6"
+block2 = "0.6"
+objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSError"] }
+objc2-app-kit = { version = "0.3", features = ["NSImage", "NSResponder", "NSView"] }
+objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit"] }
 
 [dev-dependencies]
 gpui = { version = "=0.2.2", features = ["test-support"] }

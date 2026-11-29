@@ -579,8 +579,9 @@ impl Workspace {
         let cursor = edit.input.read(cx).cursor_position().line as usize;
         let line_end = git.clone().filter(|g| self.show_blame && !g.blame.is_empty() && !edit.dirty).map(|git| {
             let now = chrono::Utc::now().timestamp();
+            let hover = super::history::BlameHover { this: cx.weak_entity(), path: path.to_path_buf() };
             let build = Rc::new(move |at: BlockRow, _: &mut Window, _: &mut App| {
-                blame_note(colors, &git, at.row, now).unwrap_or_else(|| div().into_any_element())
+                blame_note(colors, &git, at.row, now, hover.clone()).unwrap_or_else(|| div().into_any_element())
             }) as gpui_component::input::BlockBuilder;
             (cursor, build)
         });

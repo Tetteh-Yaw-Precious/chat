@@ -189,16 +189,20 @@ impl Element for WebViewElement {
             return None;
         }
 
+        // (chat) Edges rounded inward to whole device pixels: a native view on a
+        // fractional edge bleeds a pixel over what's beside it.
+        let scale = window.scale_factor() as f64;
+        let inward = |start: f32, end: f32| {
+            let start = (start as f64 * scale).ceil() / scale;
+            let end = (end as f64 * scale).floor() / scale;
+            (start, (end - start).max(0.))
+        };
+        let (x, width) = inward(bounds.origin.x.as_f32(), (bounds.origin.x + bounds.size.width).as_f32());
+        let (y, height) = inward(bounds.origin.y.as_f32(), (bounds.origin.y + bounds.size.height).as_f32());
         self.view
             .set_bounds(Rect {
-                size: dpi::Size::Logical(LogicalSize {
-                    width: (bounds.size.width.as_f32()).into(),
-                    height: (bounds.size.height.as_f32()).into(),
-                }),
-                position: dpi::Position::Logical(dpi::LogicalPosition::new(
-                    bounds.origin.x.into(),
-                    bounds.origin.y.into(),
-                )),
+                size: dpi::Size::Logical(LogicalSize { width, height }),
+                position: dpi::Position::Logical(dpi::LogicalPosition::new(x, y)),
             })
             .unwrap();
 

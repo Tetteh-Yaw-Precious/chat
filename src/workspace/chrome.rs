@@ -74,6 +74,8 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
         TabKind::Terminal(_) => Glyph::Terminal.into(),
         TabKind::ServerLog(..) => Glyph::Zap.into(),
         TabKind::GitOutput(_) => Glyph::Branch.into(),
+        TabKind::Browser(_) => Glyph::Globe.into(),
+        TabKind::Commits(_) => Glyph::Graph.into(),
     }
 }
 
@@ -350,7 +352,7 @@ impl Workspace {
                     crate::menu::Item::new("Open in new window").icon(IconName::ExternalLink).on_click(act(Workspace::detach)),
                 ));
             }
-            if matches!(kind, TabKind::Terminal(_)) {
+            if matches!(kind, TabKind::Terminal(_) | TabKind::Browser(_)) {
                 entries.push(crate::menu::Entry::Item(
                     crate::menu::Item::new(if pinned { "Unpin" } else { "Pin" }).icon(Glyph::Pin).on_click(act(Workspace::toggle_pin)),
                 ));
@@ -901,6 +903,11 @@ impl Workspace {
                     let many = self.current_project().roots().len() > 1;
                     ("Git output".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
                 }
+                TabKind::Browser(id) => self.browser_label(*id, cx),
+                TabKind::Commits(root) => {
+                    let many = self.current_project().roots().len() > 1;
+                    ("Commits".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
+                }
             };
             // What the tab holds in full: the label is cut short, the tooltip isn't.
             let tip = {
@@ -913,6 +920,11 @@ impl Workspace {
                     TabKind::Terminal(cwd) => format!("Terminal · {}", full(cwd)),
                     TabKind::ServerLog(name, root) => format!("{name} logs · {}", full(root)),
                     TabKind::GitOutput(root) => format!("Git output · {}", full(root)),
+                    TabKind::Commits(root) => format!("Commits · {}", full(root)),
+                    TabKind::Browser(id) => match self.browsers.get(id) {
+                        Some(Ok(b)) => b.read(cx).url.clone(),
+                        _ => "Browser".to_string(),
+                    },
                 };
                 SharedString::from(if stale { format!("{what}\nOut of date — open it to see why") } else { what })
             };
@@ -939,6 +951,7 @@ impl Workspace {
                     .child(icon(match (&t.kind, self.current_thread()) {
                         // The chat wears its agent's mark.
                         (TabKind::Chat, Some(thread)) => self.agent_glyph(thread.agent),
+                        (TabKind::Browser(id), _) => self.browser_glyph(*id, cx).into(),
                         (kind, _) => tab_glyph(kind),
                     }).size(px(13.)).text_color(rgb(match (&t.kind, active) {
                         (TabKind::Diff(_) | TabKind::GitDiff(..), _) => colors.amber,
@@ -1014,6 +1027,9 @@ impl Workspace {
                             s.open_terminal(window, cx)
                         })),
                     ))
+                    .child(icon_button("open-browser", Glyph::Globe, "Browser · ⌘ ⇧ B").on_click(cx.listener(|s, _, window, cx| {
+                        s.open_browser(None, window, cx);
+                    })))
                     .child(icon_button("new-tab", IconName::Plus, "Open a file").on_click(cx.listener(|s, _, _, cx| {
                         s.side = Side::Files;
                         s.side_open = true;
@@ -1046,7 +1062,7 @@ impl Workspace {
                     "Nothing is unstaged in this file anymore. This diff is out of date."
                 })
             }
-            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) => None,
+            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) => None,
         }
     }
 
@@ -1061,6 +1077,8 @@ impl Workspace {
             TabKind::Terminal(cwd) => return self.terminal_view(cwd, cx),
             TabKind::ServerLog(name, root) => return self.server_log_view(name, root, window, cx),
             TabKind::GitOutput(root) => return self.git_output_view(root, cx),
+            TabKind::Browser(id) => return self.browser_view(*id, cx),
+            TabKind::Commits(root) => return self.history_view(root, window, cx),
         };
         // A Git diff that failed to load already says why in its place.
         let explained = match kind {

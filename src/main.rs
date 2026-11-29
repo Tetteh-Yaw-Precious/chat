@@ -1,9 +1,11 @@
 mod agent;
+mod canvas;
 mod copy;
 mod editors;
 mod icons;
 mod git;
 mod git_watch;
+mod graph;
 mod lsp;
 mod menu;
 mod missions;
@@ -39,6 +41,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-2", ShowChanges, None),
         KeyBinding::new("cmd-3", ShowFiles, None),
         KeyBinding::new("ctrl-`", OpenTerminal, None),
+        KeyBinding::new("cmd-shift-b", OpenBrowser, None),
         KeyBinding::new("enter", Submit, Some("Composer > Input")),
         KeyBinding::new(
             "shift-enter",
@@ -114,6 +117,7 @@ fn main() {
                     MenuItem::action("New Thread", NewThread),
                     MenuItem::action("Add Project…", AddProject),
                     MenuItem::action("Open Terminal", OpenTerminal),
+                    MenuItem::action("Open Browser", OpenBrowser),
                     MenuItem::separator(),
                     MenuItem::action("Save", Save),
                     MenuItem::action("Close Tab", CloseTab),

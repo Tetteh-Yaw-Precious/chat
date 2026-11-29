@@ -116,10 +116,8 @@ impl Look {
     }
 }
 
-fn source_path(source: &LineSource) -> &Path {
-    match source {
-        LineSource::File(path) | LineSource::Diff(path) | LineSource::GitDiff(path, _) => path,
-    }
+fn source_path(source: &LineSource) -> PathBuf {
+    source.path()
 }
 
 fn tab_of(source: &LineSource) -> TabKind {
@@ -127,6 +125,7 @@ fn tab_of(source: &LineSource) -> TabKind {
         LineSource::File(path) => TabKind::File(path.clone()),
         LineSource::Diff(path) => TabKind::Diff(path.clone()),
         LineSource::GitDiff(path, staged) => TabKind::GitDiff(path.clone(), *staged),
+        LineSource::Commit(root, ..) => TabKind::Commits(root.clone()),
     }
 }
 
@@ -486,7 +485,7 @@ impl Workspace {
         for path in stale {
             self.files.insert(path.clone(), read_lines(&path));
             // The server's ranges were for the old text.
-            if let Some(mark) = self.symbol.as_mut().filter(|m| source_path(&m.source) == path) {
+            if let Some(mark) = self.symbol.as_mut().filter(|m| source_path(&m.source) == *path) {
                 mark.server = None;
             }
         }
@@ -550,7 +549,7 @@ impl Workspace {
 
     /// Whether ⌘-click can look things up in `source`.
     fn navigable(&self, source: &LineSource) -> bool {
-        self.ready_server(source_path(source)).is_some()
+        self.ready_server(&source_path(source)).is_some()
     }
 
     /// Where byte `shown` of `row` in a pane is, in the server's copy of its
@@ -558,7 +557,7 @@ impl Workspace {
     /// removed lines, and files the pane shows differently from the server,
     /// have no place.
     fn target(&self, source: &LineSource, row: usize, shown: usize) -> Option<Target> {
-        let path = source_path(source);
+        let path = &source_path(source);
         let (id, server) = self.ready_server(path)?;
         let doc = server.text(path)?;
         let line = match source {
@@ -566,7 +565,7 @@ impl Workspace {
                 let Some(Ok(file)) = self.files.get(path) else { return None };
                 (file.text == doc).then_some(row)?
             }
-            LineSource::Diff(_) | LineSource::GitDiff(..) => {
+            LineSource::Diff(_) | LineSource::GitDiff(..) | LineSource::Commit(..) => {
                 let (old, new) = self.diff_sides(source)?;
                 let shown_line = diff_lines(&old, &new).into_iter().nth(row)?;
                 let n = shown_line.new.filter(|_| shown_line.kind != LineKind::Del)?;
@@ -893,13 +892,13 @@ impl Workspace {
                     target.client.call::<References>(params).map(move |r| r.map(|ls| ls.unwrap_or_default().into_iter().filter_map(one).collect())).boxed_local()
                 }
             };
-        } else if let (Look::Definition, Some((server_id, server))) = (look, self.ready_server(source_path(&source))) {
+        } else if let (Look::Definition, Some((server_id, server))) = (look, self.ready_server(&source_path(&source))) {
             let Some(client) = server.client.clone() else { return };
             id = server_id;
             let params = WorkspaceSymbolParams { query: word.clone(), work_done_progress_params: Default::default(), partial_result_params: Default::default() };
             asked = client.call::<WorkspaceSymbolRequest>(params).map(move |r| r.map(|found| named(found, &word))).boxed_local();
         } else {
-            let why = match self.lsp_badge(source_path(&source)) {
+            let why = match self.lsp_badge(&source_path(&source)) {
                 _ if self.navigable(&source) => "This line can't be looked up".into(),
                 Some(badge) => badge.text,
                 None => "No language server for this file".into(),

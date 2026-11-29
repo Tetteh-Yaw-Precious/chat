@@ -157,7 +157,7 @@ impl Inline {
                     let start = self.text.len();
                     let chip = Style { chip: true, ..Style::default() };
                     let shown = name.text.replace(' ', "\u{a0}");
-                    self.push(&format!("{}{shown}{}", super::mentions::LEAD, super::mentions::TRAIL), &chip);
+                    self.push(&format!("{}{shown}{}", CHIP_LEAD, CHIP_TRAIL), &chip);
                     self.chips.push((start..self.text.len(), icon.into()));
                 }
                 Node::Link(l) => self.walk(
@@ -261,6 +261,11 @@ impl Inline {
     }
 }
 
+/// Room the transcript leaves around a chip's name for its icon and edge:
+/// figure spaces before, no-break spaces after, so they never break a line.
+const CHIP_LEAD: &str = "\u{2007}\u{2007}\u{2007}";
+const CHIP_TRAIL: &str = "\u{a0}\u{a0}";
+
 /// Text with mention chips drawn over it: a border around each mention and its
 /// file's icon in the space left before the name, as in the composer.
 struct Chips {
@@ -297,7 +302,7 @@ impl Element for Chips {
         self.child.paint(window, cx);
         let line = self.layout.line_height();
         for (range, icon) in &self.chips {
-            let lead = range.start + super::mentions::LEAD.len();
+            let lead = range.start + CHIP_LEAD.len();
             let (Some(start), Some(end), Some(name)) = (
                 self.layout.position_for_index(range.start),
                 self.layout.position_for_index(range.end),
@@ -323,7 +328,17 @@ impl Element for Chips {
 /// it in a tab, as its link would.
 fn image(url: String, path: std::path::PathBuf, cx: &Ctx) -> AnyElement {
     let on_link = cx.on_link.clone();
-    div()
+    let picture = img(path.clone()).object_fit(ObjectFit::Contain);
+    // Sized to the image's own shape: GPUI clamps each side separately, which
+    // would letterbox a big screenshot in a 560×420 box.
+    let picture = match image_size(&path) {
+        Some((w, h)) => {
+            let scale = (560. / w).min(420. / h).min(1.);
+            picture.w(px(w * scale)).h(px(h * scale))
+        }
+        None => picture.max_w(px(560.)).max_h(px(420.)),
+    };
+    let framed = div()
         .id(cx.id("image"))
         .flex_shrink_0()
         .max_w_full()
@@ -337,8 +352,22 @@ fn image(url: String, path: std::path::PathBuf, cx: &Ctx) -> AnyElement {
                 f(&url, window, cx);
             }
         })
-        .child(img(path).max_w(px(560.)).max_h(px(420.)).object_fit(ObjectFit::Contain))
-        .into_any_element()
+        .child(picture);
+    // In a row so the frame hugs the image rather than stretching across.
+    row().w_full().child(framed).into_any_element()
+}
+
+/// An image file's pixel size, read from its header once per path.
+fn image_size(path: &std::path::Path) -> Option<(f32, f32)> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    thread_local!(static SIZES: std::cell::RefCell<HashMap<PathBuf, Option<(f32, f32)>>> = Default::default());
+    SIZES.with_borrow_mut(|sizes| {
+        *sizes.entry(path.to_path_buf()).or_insert_with(|| {
+            let s = imagesize::size(path).ok()?;
+            (s.width > 0 && s.height > 0).then(|| (s.width as f32, s.height as f32))
+        })
+    })
 }
 
 fn inline(nodes: &[Node], cx: &Ctx) -> AnyElement {

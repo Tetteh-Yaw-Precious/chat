@@ -170,6 +170,11 @@ impl Workspace {
         {
             overlays.push(overlay);
         }
+        if pointer.is_none_or(|w| w == here)
+            && let Some(overlay) = self.blame_overlay(cx)
+        {
+            overlays.push(overlay);
+        }
         if let Some(menu) = self.popup.clone().filter(|_| self.popup_window.is_none_or(|w| w == here)) {
             overlays.push(
                 deferred(

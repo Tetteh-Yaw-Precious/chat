@@ -252,6 +252,28 @@ impl Workspace {
                     .on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::File(path.clone()), cx))),
             );
         }
+        // The project's prototyping canvases, to open on the board.
+        let prototypes = self.prototypes.get(&project.path).cloned().unwrap_or_default();
+        let mut prototype_rows = col();
+        for (i, canvas) in prototypes.iter().enumerate() {
+            let dir = canvas.dir.clone();
+            prototype_rows = prototype_rows.child(
+                item(
+                    colors,
+                    icon(match canvas.platform {
+                        Some(crate::canvas::Platform::Web) => Glyph::Laptop,
+                        _ => Glyph::Smartphone,
+                    })
+                    .text_color(rgb(colors.muted)),
+                    &canvas.name,
+                    label(colors, canvas.detail.clone()),
+                )
+                    .id(("prototype", i))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)))
+                    .on_click(cx.listener(move |s, _, window, cx| s.open_canvas(&dir, window, cx))),
+            );
+        }
         let folders = self.folders_section(cx);
         col()
             .pb_3()
@@ -264,6 +286,7 @@ impl Workspace {
                 let done = thread.plan.iter().filter(|(step, _)| *step == Step::Done).count();
                 s.child(section(colors, format!("Plan · {done} of {total} done"), None)).child(plan)
             })
+            .when(!prototypes.is_empty(), |s| s.child(section(colors, "Prototypes", Some(prototypes.len()))).child(prototype_rows))
             .when(!files.is_empty(), |s| s.child(section(colors, "Files", Some(files.len()))).child(file_rows))
             .when(!found.is_empty(), |s| s.child(section(colors, "Instructions", Some(found.len()))).child(instructions))
     }

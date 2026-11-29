@@ -518,24 +518,220 @@ pub fn diff(root: &Path, entry: &Entry, staged: bool) -> Result<Diff, String> {
         let index = if matches!(entry.index, b'R' | b'C') { &entry.path } else { before_path };
         (blob(root, index, ":"), std::fs::read(root.join(&entry.path)).ok())
     };
-    if let Some(format) = image_format(&entry.path) {
+    Ok(sides(&entry.path, old, new))
+}
+
+/// Two sides of a file at `path`, as the view shows them: pictures, text, or
+/// too big or binary to show.
+fn sides(path: &Path, old: Option<Vec<u8>>, new: Option<Vec<u8>>) -> Diff {
+    if let Some(format) = image_format(path) {
         let side = |bytes: Option<Vec<u8>>| bytes.filter(|b| !b.is_empty()).map(|b| std::sync::Arc::new(gpui::Image::from_bytes(format, b)));
         let (old, new) = (side(old), side(new));
         if old.iter().chain(&new).any(|i| i.bytes.len() > MAX_IMAGE) {
-            return Ok(Diff::Large);
+            return Diff::Large;
         }
-        return Ok(Diff::Image { old, new });
+        return Diff::Image { old, new };
     }
     let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
     if old.len() > MAX_DIFF || new.len() > MAX_DIFF {
-        return Ok(Diff::Large);
+        return Diff::Large;
     }
     let text = |bytes: Vec<u8>| (!bytes.contains(&0)).then(|| String::from_utf8(bytes).ok()).flatten();
-    Ok(match (text(old), text(new)) {
+    match (text(old), text(new)) {
         (Some(old), Some(new)) => Diff::Text { old, new },
         _ => Diff::Binary,
-    })
+    }
 }
+// ── History ──────────────────────────────────────────────────────────────────
+
+/// How many commits the commit graph reads.
+pub const LOG_LIMIT: usize = 3000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefKind {
+    /// The checked-out branch, or a detached HEAD.
+    Head,
+    Branch,
+    Remote,
+    Tag,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ref {
+    pub name: String,
+    pub kind: RefKind,
+}
+/// A commit as the commit graph lists it.
+#[derive(Clone, Debug)]
+pub struct LogCommit {
+    pub sha: String,
+    pub parents: Vec<String>,
+    pub author: String,
+    pub email: String,
+    /// Seconds since the epoch.
+    pub time: i64,
+    pub subject: String,
+    pub refs: Vec<Ref>,
+}
+
+/// `log --format=%D` decorations, e.g. `HEAD -> main, origin/main, tag: v1`.
+fn parse_refs(decorations: &str) -> Vec<Ref> {
+    let mut out = vec![];
+    for part in decorations.split(", ").map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, kind) = if let Some(branch) = part.strip_prefix("HEAD -> ") {
+            (branch, RefKind::Head)
+        } else if part == "HEAD" {
+            ("HEAD", RefKind::Head)
+        } else if let Some(tag) = part.strip_prefix("tag: ") {
+            (tag, RefKind::Tag)
+        } else if part.ends_with("/HEAD") {
+            continue;
+        } else if part.contains('/') && !part.starts_with("refs/") {
+            (part, RefKind::Remote)
+        } else {
+            (part, RefKind::Branch)
+        };
+        out.push(Ref { name: name.to_owned(), kind });
+    }
+    out
+}
+
+/// History newest first, in an order the graph lays out well: of `branch`
+/// alone, or of every local and remote-tracking branch and tag. A repository
+/// with no commits has an empty history.
+pub fn log(root: &Path, limit: usize, branch: Option<&str>) -> Result<Vec<LogCommit>, String> {
+    if run(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() && run(root, &["for-each-ref", "--count=1"]).is_ok_and(|o| o.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let n = format!("-n{limit}");
+    let base = ["log", "--date-order", &n, "--no-show-signature", "--decorate=short", "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%D%x1e"];
+    let out = match branch {
+        // `--end-of-options`, so a branch can't be read as a flag.
+        Some(branch) => run(root, &[&base[..], &["--end-of-options", branch, "--"]].concat())?,
+        // A detached or unborn HEAD may not resolve; the branches still do.
+        None => run(root, &[&base[..], &["--branches", "--remotes", "--tags", "HEAD", "--"]].concat())
+            .or_else(|_| run(root, &[&base[..], &["--branches", "--remotes", "--tags", "--"]].concat()))?,
+    };
+    Ok(parse_log(&String::from_utf8_lossy(&out)))
+}
+
+/// Local branches, then remote-tracking ones, by name.
+pub fn branches(root: &Path) -> Result<Vec<String>, String> {
+    let out = run(root, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"])?;
+    Ok(String::from_utf8_lossy(&out)
+        .lines()
+        .filter(|r| !r.ends_with("/HEAD"))
+        .filter_map(|r| r.strip_prefix("refs/heads/").or_else(|| r.strip_prefix("refs/remotes/")))
+        .map(String::from)
+        .collect())
+}
+
+/// Fetch every remote, pruning branches gone from them, with their tags.
+pub fn fetch(root: &Path) -> Result<(), String> {
+    let mut cmd = command(root);
+    // Never wait on a credential prompt nobody can see.
+    cmd.env("GIT_TERMINAL_PROMPT", "0").args(["fetch", "--all", "--prune", "--tags"]);
+    checked(cmd.output()).map(|_| ())
+}
+fn parse_log(text: &str) -> Vec<LogCommit> {
+    text.split('\x1e')
+        .filter_map(|record| {
+            let f: Vec<&str> = record.trim_start_matches('\n').split('\x1f').collect();
+            (f.len() >= 7).then(|| LogCommit {
+                sha: f[0].to_owned(),
+                parents: f[1].split_whitespace().map(String::from).collect(),
+                author: f[2].to_owned(),
+                email: f[3].to_owned(),
+                time: f[4].trim().parse().unwrap_or(0),
+                subject: f[5].to_owned(),
+                refs: parse_refs(f[6]),
+            })
+        })
+        .collect()
+}
+
+/// Where every branch, tag and HEAD point, to tell whether history moved.
+pub fn tips(root: &Path) -> String {
+    let refs = run(root, &["for-each-ref", "--format=%(objectname) %(refname)"]).unwrap_or_default();
+    let head = run(root, &["rev-parse", "-q", "HEAD"]).unwrap_or_default();
+    format!("{}\n{}", String::from_utf8_lossy(&head).trim(), String::from_utf8_lossy(&refs))
+}
+
+/// A file a commit changed, against its first parent.
+#[derive(Clone, Debug)]
+pub struct ChangedFile {
+    pub path: PathBuf,
+    /// Where a renamed or copied file came from.
+    pub old_path: Option<PathBuf>,
+    /// `A`, `M`, `D`, `R`, `C` or `T`.
+    pub status: u8,
+    pub stat: Option<(u32, u32)>,
+}
+#[derive(Clone, Debug)]
+pub struct CommitDetail {
+    pub sha: String,
+    pub parents: Vec<String>,
+    pub author: String,
+    pub email: String,
+    pub time: i64,
+    pub message: String,
+    pub files: Vec<ChangedFile>,
+}
+impl CommitDetail {
+    pub fn subject(&self) -> &str {
+        self.message.lines().next().unwrap_or_default()
+    }
+    /// The message past its subject line.
+    pub fn body(&self) -> &str {
+        self.message.split_once('\n').map(|(_, rest)| rest.trim()).unwrap_or_default()
+    }
+}
+
+/// A commit's message and the files it changed against its first parent.
+pub fn commit_detail(root: &Path, sha: &str) -> Result<CommitDetail, String> {
+    let out = run(root, &["log", "-1", "--no-show-signature", "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%B", sha, "--"])?;
+    let text = String::from_utf8_lossy(&out);
+    let mut parts = text.splitn(6, '\0');
+    let mut next = || parts.next().unwrap_or_default().to_owned();
+    let (full, parents, author, email, time, message) = (next(), next(), next(), next(), next(), next());
+    let parents: Vec<String> = parents.split_whitespace().map(String::from).collect();
+    let full = full.trim().to_owned();
+    let tree = |format: &str| {
+        let mut args = vec!["diff-tree", "-r", "-M", "--no-commit-id", "--no-ext-diff", "-z", format];
+        match parents.first() {
+            Some(parent) => args.extend([parent.as_str(), full.as_str()]),
+            None => args.extend(["--root", full.as_str()]),
+        }
+        run(root, &args)
+    };
+    let names = tree("--name-status")?;
+    let stats = tree("--numstat").map(|out| parse_numstat(&out)).unwrap_or_default();
+    let mut fields = names.split(|b| *b == 0).filter(|f| !f.is_empty());
+    let mut files = Vec::new();
+    while let (Some(status), Some(name)) = (fields.next(), fields.next()) {
+        let status = status.first().copied().unwrap_or(b'M');
+        let (old_path, path) = if matches!(status, b'R' | b'C') {
+            let Some(new) = fields.next() else { break };
+            (Some(self::path(name)), self::path(new))
+        } else {
+            (None, self::path(name))
+        };
+        let stat = stats.iter().find(|(p, _)| *p == path).and_then(|(_, stat)| *stat);
+        files.push(ChangedFile { path, old_path, status, stat });
+    }
+    Ok(CommitDetail { sha: full, parents, author, email, time: time.trim().parse().unwrap_or(0), message: message.trim_end().to_owned(), files })
+}
+
+/// One file's change in commit `sha`, against its first parent `parent`.
+pub fn commit_diff(root: &Path, sha: &str, parent: Option<&str>, file: &ChangedFile) -> Result<Diff, String> {
+    let before = file.old_path.as_deref().unwrap_or(&file.path);
+    let old = match (parent, file.status) {
+        (_, b'A') | (None, _) => None,
+        (Some(parent), _) => blob(root, before, &format!("{parent}:")),
+    };
+    let new = (file.status != b'D').then(|| blob(root, &file.path, &format!("{sha}:"))).flatten();
+    Ok(sides(&file.path, old, new))
+}
+
 /// How a line of the working file differs from HEAD, for the file view's gutter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
@@ -1025,6 +1221,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn reads_history_with_refs_and_a_commits_files() {
+        let r = Repo::new();
+        assert!(log(&r.0, 10, None).unwrap().is_empty(), "no commits yet");
+        r.write("a", "one\n");
+        r.stage("a");
+        r.commit();
+        r.write("a", "one\ntwo\n");
+        r.write("b", "new\n");
+        r.stage("a");
+        r.stage("b");
+        operate(&r.0, Operation::Commit("second\n\nbody here".into())).unwrap();
+        run(&r.0, &["tag", "v1"]).unwrap();
+        let commits = log(&r.0, 10, None).unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].email, "test@example.com");
+        // A branch made at the root has only the root in its history.
+        run(&r.0, &["branch", "old", &commits[1].sha]).unwrap();
+        let branches = branches(&r.0).unwrap();
+        assert!(branches.contains(&"old".to_string()) && branches.len() == 2, "{branches:?}");
+        let old = log(&r.0, 10, Some("old")).unwrap();
+        assert_eq!(old.iter().map(|c| c.sha.clone()).collect::<Vec<_>>(), vec![commits[1].sha.clone()]);
+        assert_eq!(commits[0].subject, "second");
+        assert_eq!(commits[0].parents, vec![commits[1].sha.clone()]);
+        assert!(commits[0].refs.iter().any(|r| r.kind == RefKind::Head));
+        assert!(commits[0].refs.contains(&Ref { name: "v1".into(), kind: RefKind::Tag }));
+        let detail = commit_detail(&r.0, &commits[0].sha).unwrap();
+        assert_eq!((detail.subject(), detail.body()), ("second", "body here"));
+        let paths: Vec<_> = detail.files.iter().map(|f| (f.path.clone(), f.status, f.stat)).collect();
+        assert_eq!(paths, vec![(PathBuf::from("a"), b'M', Some((1, 0))), (PathBuf::from("b"), b'A', Some((1, 0)))]);
+        match commit_diff(&r.0, &detail.sha, detail.parents.first().map(String::as_str), &detail.files[0]).unwrap() {
+            Diff::Text { old, new } => assert_eq!((old.as_str(), new.as_str()), ("one\n", "one\ntwo\n")),
+            other => panic!("expected text, got {other:?}"),
+        }
+        // The root commit diffs against nothing.
+        let root = commit_detail(&r.0, &commits[1].sha).unwrap();
+        assert_eq!(root.files.len(), 1);
+        assert!(matches!(commit_diff(&r.0, &root.sha, None, &root.files[0]).unwrap(), Diff::Text { old, .. } if old.is_empty()));
+    }
+    #[test]
+    fn reads_ref_decorations() {
+        let refs = parse_refs("HEAD -> main, origin/main, origin/HEAD, tag: v1.2, feature");
+        let kinds: Vec<_> = refs.iter().map(|r| (r.name.as_str(), r.kind)).collect();
+        assert_eq!(kinds, vec![("main", RefKind::Head), ("origin/main", RefKind::Remote), ("v1.2", RefKind::Tag), ("feature", RefKind::Branch)]);
     }
     #[test]
     fn changes_for_message_prefers_what_is_staged() {

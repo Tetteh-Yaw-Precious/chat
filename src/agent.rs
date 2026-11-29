@@ -149,7 +149,15 @@ pub struct Setting {
 }
 impl Setting {
     pub fn current_name(&self) -> &str {
-        self.choices.iter().find(|c| c.id == self.current).map_or(self.current.as_str(), |c| c.name.as_str())
+        let Some(choice) = self.choices.iter().find(|c| c.id == self.current) else {
+            return &self.current;
+        };
+        // Claude's "Default (recommended)" model row describes itself with the
+        // model it runs, which is the name worth showing.
+        match &choice.detail {
+            Some(detail) if self.role == Role::Model && choice.id == "default" && !detail.is_empty() => detail,
+            _ => &choice.name,
+        }
     }
 }
 
@@ -602,7 +610,8 @@ fn failure_text(failure: Failure) -> String {
 
 /// Added to the agent's system prompt: app-specific guidance such as keeping
 /// plans in the Context panel (fed by the task-list tools, not a file),
-/// drawing images inline, and preferring ripgrep for searches.
+/// drawing images inline, the browser tab and its tools, and preferring
+/// ripgrep for searches.
 const SESSION_PROMPT: &str = "You are running inside a chat app that shows your task list as the plan in its \
 Context panel. When the user asks you to plan, make a plan, or create a plan, record it with your task-list tools \
 (TodoWrite, or TaskCreate and TaskUpdate), one task per step, and keep their status current as you work. Do not \
@@ -611,6 +620,16 @@ write the plan to a Markdown or other file in the project unless the user explic
 The chat draws images inline. To show the user an image file (a screenshot, a chart, a rendered design), write a \
 Markdown image with its absolute path, such as ![chart](/abs/path/chart.png); PNG, JPEG, GIF, WebP, BMP and TIFF \
 are drawn. Do this only when seeing the image helps the user, not for every image you touch.
+
+The app has a browser tab beside the chat that the user sees too. Use the chat server's browser tools \
+(browser_open, browser_reload, browser_screenshot, browser_console, browser_eval) to look at web work you're doing: \
+open the dev server or the HTML file, reload after changes, and check screenshots and console errors before saying \
+a change looks right. The user may also send annotations: comments pinned to elements of a page, with the element's \
+selector, markup, styles and a picture of it.
+
+When the user asks for screens, mockups, a prototype or a design to look at (for example \"design the screens for a \
+recipe app\"), make them on a prototyping canvas rather than as loose files: call canvas_create (or canvas_open to \
+continue one); it returns the framework to follow.
 
 When you search files from the shell, prefer ripgrep (`rg`) over `grep`: it respects .gitignore, skips binaries \
 and is faster on large trees. Fall back to `grep` only if `rg` is not installed.";
@@ -996,7 +1015,7 @@ fn text(block: ContentBlock) -> Option<String> {
     }
 }
 
-fn is_image(uri: &str) -> bool {
+pub(crate) fn is_image(uri: &str) -> bool {
     let ext = uri.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff")
 }
@@ -1109,23 +1128,27 @@ fn keep_images_in(text: &str, dir: &Path) -> Option<String> {
 fn prompt(text: String, images: bool) -> Vec<ContentBlock> {
     let mut blocks = Vec::new();
     if images {
-        let marker = format!("@{}/", images_dir().display());
-        let mut seen = Vec::new();
-        for (at, _) in text.match_indices(&marker) {
-            let rest = &text[at + 1..];
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let path = PathBuf::from(&rest[..end]);
-            if seen.contains(&path) {
-                continue;
-            }
-            if let Some(block) = image_block(&path) {
-                blocks.push(block);
-            }
-            seen.push(path);
-        }
+        blocks.extend(mentioned_images(&text, &images_dir()).iter().filter_map(|path| image_block(path)));
     }
     blocks.insert(0, ContentBlock::Text(TextContent::new(text)));
     blocks
+}
+
+/// The images in `dir` that `text` mentions, once each. The folder's own path
+/// may have spaces (Application Support does), so a name is read only after it:
+/// stored names are hex and an extension, ending at anything else.
+fn mentioned_images(text: &str, dir: &Path) -> Vec<PathBuf> {
+    let marker = format!("@{}/", dir.display());
+    let mut seen = Vec::new();
+    for (at, _) in text.match_indices(&marker) {
+        let name = &text[at + marker.len()..];
+        let end = name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))).unwrap_or(name.len());
+        let path = dir.join(name[..end].trim_end_matches('.'));
+        if end > 0 && !seen.contains(&path) {
+            seen.push(path);
+        }
+    }
+    seen
 }
 
 fn image_block(path: &Path) -> Option<ContentBlock> {
@@ -1252,6 +1275,15 @@ mod tests {
     use futures::executor::block_on;
 
     #[test]
+    fn finds_mentioned_images_in_folders_with_spaces() {
+        let dir = Path::new("/Users/a/Library/Application Support/Chat/images");
+        let text = "look @/Users/a/Library/Application Support/Chat/images/ab12.png and again \
+                    @/Users/a/Library/Application Support/Chat/images/ab12.png, then \
+                    @/Users/a/Library/Application Support/Chat/images/cd34.jpg. Not @/elsewhere/x.png";
+        assert_eq!(super::mentioned_images(text, dir), vec![dir.join("ab12.png"), dir.join("cd34.jpg")]);
+    }
+
+    #[test]
     fn local_images_are_kept_in_the_images_folder() {
         let root = std::env::temp_dir().join(format!("chat-keep-{}", std::process::id()));
         let (tmp, kept) = (root.join("tmp"), root.join("images"));
@@ -1317,6 +1349,23 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(translate(update), Some(Event::RateLimit(limits)) if limits[0].status == LimitStatus::Allowed));
+    }
+
+    #[test]
+    fn default_model_shows_the_model_it_runs() {
+        let choice = |id: &str, name: &str, detail: Option<&str>| Choice { id: id.into(), name: name.into(), detail: detail.map(Into::into) };
+        let mut model = Setting {
+            id: "model".into(),
+            name: "Model".into(),
+            role: Role::Model,
+            current: "default".into(),
+            choices: vec![choice("default", "Default (recommended)", Some("Opus 5.5")), choice("sonnet", "Sonnet", Some("Fast"))],
+        };
+        assert_eq!(model.current_name(), "Opus 5.5");
+        model.current = "sonnet".into();
+        assert_eq!(model.current_name(), "Sonnet");
+        let effort = Setting { role: Role::Effort, current: "default".into(), choices: vec![choice("default", "Default", Some("x"))], ..model };
+        assert_eq!(effort.current_name(), "Default");
     }
 
     #[test]

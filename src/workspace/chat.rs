@@ -7,14 +7,12 @@ use crate::{
     menu::{Entry, Item},
     model::{Ask, AskOutcome, Permission, ToolCall},
 };
-use gpui_component::{Icon, IconName, Rope, scroll::ScrollableElement, input::{DocumentColorProvider, Input}, tooltip::Tooltip};
-use lsp_types::{Color, ColorInformation, Position, Range};
+use gpui_component::{Icon, IconName, scroll::ScrollableElement, input::Input, tooltip::Tooltip};
 
 /// The transcript and composer share one readable column.
 const COLUMN: f32 = 760.;
 /// How much of a tool's output an opened tool call shows: the end, where results are.
 const TOOL_OUTPUT_LINES: usize = 200;
-use super::mentions::MARKER as FILE_MARKER;
 
 /// The file a link points at, and the 1-based lines it names, if any:
 /// `file://` URLs and paths, absolute or relative to `root`, ending in
@@ -258,17 +256,14 @@ fn activity_summary(blocks: &[Block]) -> String {
     line
 }
 
-fn dropped_paths(paths: &[PathBuf], root: Option<&Path>, mentions: &mut Vec<FileMention>, window: &Window) -> String {
-    let added = paths
-        .iter()
-        .map(|path| super::mentions::fit(super::mentions::path_mention(path, root), window))
-        .collect::<Vec<_>>();
-    let mut text = added.iter().map(|mention| mention.token.as_str()).collect::<Vec<_>>().join(" ");
-    mentions.extend(added);
-    if !text.is_empty() {
-        text.push(' ');
+/// Chips for dropped or pasted paths, a space after each.
+fn dropped_paths(paths: &[PathBuf], root: Option<&Path>) -> super::composer::Draft {
+    let mut draft = super::composer::Draft::default();
+    for path in paths {
+        draft.push_chip(super::mentions::path_mention(path, root));
+        draft.push_text(" ");
     }
-    text
+    draft
 }
 
 /// What a mention becomes when the composer's text leaves it.
@@ -293,61 +288,13 @@ fn escape_markdown(text: &str) -> String {
     })
 }
 
-pub(super) fn replace_file_mentions(text: &str, mentions: &[FileMention], mode: Mentions) -> String {
-    let mut text = text.to_string();
-    for mention in mentions {
-        let with = match mode {
-            Mentions::Names => mention.label.clone(),
-            Mentions::Paths => mention.sent.clone(),
-            Mentions::Chips => format!("[{}](<chip:{}|{}>)", escape_markdown(&mention.label), mention.icon, mention.reference.replace(['<', '>', '\n'], "")),
-        };
-        text = text.replacen(&mention.token, &with, 1);
-    }
-    // If a token was partially edited, do not leak its invisible delimiters.
-    text.replace(FILE_MARKER, "")
-}
-
-pub(super) fn lsp_position(text: &str, offset: usize) -> Position {
-    let before = &text[..offset];
-    let line = before.bytes().filter(|byte| *byte == b'\n').count() as u32;
-    let column = before.rsplit_once('\n').map_or(before, |(_, line)| line).encode_utf16().count() as u32;
-    Position::new(line, column)
-}
-
-/// Uses the input's document-color hook to paint dropped basenames like inline
-/// chips. The full path never enters the rendered text.
-pub(super) struct FileMentionColors(Rc<RefCell<Vec<FileMention>>>);
-
-impl FileMentionColors {
-    pub(super) fn new(mentions: Rc<RefCell<Vec<FileMention>>>) -> Self {
-        Self(mentions)
-    }
-}
-
-impl DocumentColorProvider for FileMentionColors {
-    fn document_colors(&self, text: &Rope, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<ColorInformation>>> {
-        let text = text.to_string();
-        let color = palette(cx).hover;
-        let color = Color {
-            red: ((color >> 16) & 0xff) as f32 / 255.,
-            green: ((color >> 8) & 0xff) as f32 / 255.,
-            blue: (color & 0xff) as f32 / 255.,
-            alpha: 1.,
-        };
-        let mut colors = Vec::new();
-        let mut seen = HashSet::new();
-        for mention in self.0.borrow().iter() {
-            if !seen.insert(mention.token.clone()) {
-                continue;
-            }
-            for (start, _) in text.match_indices(&mention.token) {
-                let start = start + FILE_MARKER.len();
-                let end = start + mention.token.len() - FILE_MARKER.len() * 2;
-                colors.push(ColorInformation { range: Range::new(lsp_position(&text, start), lsp_position(&text, end)), color });
-            }
-        }
-        Task::ready(Ok(colors))
-    }
+/// The composer's text with each chip written out as `mode` says.
+pub(super) fn replace_file_mentions(draft: &super::composer::Draft, mode: Mentions) -> String {
+    draft.render(|mention| match mode {
+        Mentions::Names => mention.label.clone(),
+        Mentions::Paths => mention.sent.clone(),
+        Mentions::Chips => format!("[{}](<chip:{}|{}>)", escape_markdown(&mention.label), mention.icon, mention.reference.replace(['<', '>', '\n'], "")),
+    })
 }
 
 /// A quiet control in the composer's footer: glyph and current value.
@@ -389,13 +336,12 @@ impl Workspace {
     /// Dropped or pasted files and folders, as chips at the caret.
     fn insert_dropped_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let root = self.current_project().path.as_deref();
-        let text = dropped_paths(paths, root, &mut self.file_mentions.borrow_mut(), window);
-        if text.is_empty() {
+        let draft = dropped_paths(paths, root);
+        if draft.is_empty() {
             return;
         }
         self.composer.update(cx, |input, cx| {
-            // No range means the active selection, or the caret when it is empty.
-            input.replace_text_in_range(None, &text, window, cx);
+            input.insert_content(draft, cx);
             input.focus(window, cx);
         });
     }
@@ -416,31 +362,27 @@ impl Workspace {
         let Some(path) = crate::pasteboard::image(cx).and_then(|(bytes, ext)| crate::agent::store_image(&bytes, ext)) else {
             return false;
         };
-        let added = super::mentions::mention("Pasted image", super::mentions::sent_path(&path, None), super::mentions::icon_path(&path, false));
+        let added = FileMention {
+            image: Some(path.clone()),
+            ..super::mentions::mention("Pasted image", super::mentions::sent_path(&path, None), super::mentions::icon_path(&path, false))
+        };
         self.insert_mention(added, window, cx);
         true
     }
 
     /// Put a snippet's chip at the composer's caret, on the chat tab.
     pub(super) fn insert_mention(&mut self, added: FileMention, window: &mut Window, cx: &mut Context<Self>) {
-        let mut added = super::mentions::fit(added, window);
-        {
-            // Snippets with the same label would share a token and could swap places when sent.
-            let mentions = self.file_mentions.borrow();
-            let label = added.label.clone();
-            let mut n = 2;
-            while mentions.iter().any(|m| m.token == added.token && m.sent != added.sent) {
-                added = super::mentions::fit(super::mentions::relabel(&added, &format!("{label} ({n})")), window);
-                n += 1;
-            }
-        }
-        let token = format!("{} ", added.token);
-        self.file_mentions.borrow_mut().push(added);
+        self.place_mention(added, window, cx);
         self.active = 0;
-        self.composer.update(cx, |input, cx| {
-            input.replace_text_in_range(None, &token, window, cx);
-            input.focus(window, cx);
-        });
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Put a chip at the composer's caret, staying on the tab that's showing.
+    pub(super) fn place_mention(&mut self, added: FileMention, _: &mut Window, cx: &mut Context<Self>) {
+        let mut draft = super::composer::Draft::chip(added);
+        draft.push_text(" ");
+        self.composer.update(cx, |input, cx| input.insert_content(draft, cx));
         cx.notify();
     }
 
@@ -1252,8 +1194,7 @@ impl Workspace {
             }))
             .child(
                 div().key_context("Composer").flex_1().px(px(14.)).pt(px(12.)).pb(px(6.)).child(
-                    // No padding of its own, so its text starts at its top-left and chips land true.
-                    div().relative().child(Input::new(&self.composer).appearance(false).p_0()).child(self.chip_overlay(colors)),
+                    self.composer.clone(),
                 ),
             )
             .child(
@@ -1429,7 +1370,7 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .p_6()
-                .child(super::retro_mac::RetroMac::new(colors, self.composer.read(cx).value()))
+                .child(super::retro_mac::RetroMac::new(colors, self.composer.read(cx).value().replace(super::composer::doc::OBJ, "")))
                 .into_any_element()
         } else {
             let transcript = div()
@@ -1588,6 +1529,7 @@ mod tests {
         assert_eq!(activity_summary(&run[1..2]), "Read b.rs");
         assert_eq!(activity_summary(&[Block::Thought("x".into())]), "Thought");
     }
+    use super::super::composer::Draft;
     use super::super::mentions::path_mention as file_mention;
     use std::path::Path;
 
@@ -1613,18 +1555,19 @@ mod tests {
     #[test]
     fn dropped_project_file_shows_only_its_name_and_sends_its_path() {
         let mention = file_mention(Path::new("/project/src/main.rs"), Some(Path::new("/project")));
-        assert!(!mention.token.contains("src/"));
-        assert!(mention.token.contains("main.rs"));
-        assert_eq!(replace_file_mentions(&mention.token, &[mention.clone()], Mentions::Names), "main.rs");
-        assert_eq!(replace_file_mentions(&mention.token, &[mention.clone()], Mentions::Paths), "@src/main.rs");
-        let chip = replace_file_mentions(&mention.token, &[mention.clone()], Mentions::Chips);
-        assert!(chip.starts_with("[main.rs](<chip:") && chip.ends_with("|@src/main.rs>)"));
+        assert_eq!(mention.label, "main.rs");
+        let mut draft = Draft::plain("see ");
+        draft.push_chip(mention);
+        assert_eq!(replace_file_mentions(&draft, Mentions::Names), "see main.rs");
+        assert_eq!(replace_file_mentions(&draft, Mentions::Paths), "see @src/main.rs");
+        let chip = replace_file_mentions(&draft, Mentions::Chips);
+        assert!(chip.starts_with("see [main.rs](<chip:") && chip.ends_with("|@src/main.rs>)"));
     }
 
     #[test]
     fn dropped_external_file_sends_its_absolute_path() {
         let mention = file_mention(Path::new("/tmp/example.txt"), Some(Path::new("/project")));
-        assert_eq!(replace_file_mentions(&mention.token, &[mention.clone()], Mentions::Paths), "@/tmp/example.txt");
+        assert_eq!(replace_file_mentions(&Draft::chip(mention), Mentions::Paths), "@/tmp/example.txt");
     }
 
     #[test]

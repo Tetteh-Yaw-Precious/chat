@@ -1,22 +1,14 @@
-//! Files and symbols in the composer. A mention sits in the text as a token —
-//! invisible markers around padding and a name — which is drawn as a chip with
-//! a border and the file's icon, edits as one piece, and is replaced by its
-//! path when the message is sent. Typing `@` offers the project's files and
-//! symbols to mention.
+//! Files and symbols in the composer. A mention is a chip in the composer's
+//! text, drawn with the file's icon and name and replaced by its path (or the
+//! snippet it stands for) when the message is sent. Typing `@` offers the
+//! project's files and symbols to mention.
 use super::{ui::*, *};
 use crate::icons::Glyph;
 use gpui_component::{
     IconName, IconNamed,
-    input::{Backspace, Delete, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveLeft, MoveRight, MoveUp},
+    input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp},
 };
-use std::ops::Range;
-
-/// Word joiner: zero-width, but survives editing and copying, so it can bind a
-/// visible name to the path behind it.
-pub(super) const MARKER: &str = "\u{2060}";
-/// Room for the icon: figure spaces don't break lines and are wide enough.
-pub(super) const LEAD: &str = "\u{2007}\u{2007}\u{2007}";
-pub(super) const TRAIL: &str = "\u{a0}\u{a0}";
+use super::composer::doc::OBJ;
 /// Suggestions shown at once.
 const SHOWN: usize = 50;
 /// Files the index reads symbols from, and how large each may be.
@@ -35,25 +27,7 @@ pub(super) fn icon_path(path: &Path, dir: bool) -> SharedString {
 
 /// A mention of `label`, sending `sent` in its place.
 pub(super) fn mention(label: &str, sent: String, icon: SharedString) -> FileMention {
-    let shown = label.replace(' ', "\u{a0}");
-    FileMention { token: format!("{MARKER}{LEAD}{shown}{TRAIL}{MARKER}"), label: label.to_string(), reference: sent.clone(), sent, icon }
-}
-
-/// Widen a mention's token so the room the input gives it holds the name as
-/// the chip draws it: in the mono face, which runs wider than the input's.
-pub(super) fn fit(mut m: FileMention, window: &Window) -> FileMention {
-    let shown = m.label.replace(' ', "\u{a0}");
-    // The composer's text is `text_sm` against a rem of the theme's base size.
-    let input = (crate::theme::ui_size() + 2.) * 0.875;
-    let drawn = text_width_in(window, &shown, crate::theme::mono_size(), crate::theme::mono());
-    let room = text_width_in(window, &shown, input, crate::theme::ui_font());
-    let space = text_width_in(window, "\u{a0}", input, crate::theme::ui_font()).max(px(1.));
-    let extra = ((drawn - room) / space).ceil().max(0.) as usize;
-    if extra > 0 {
-        let end = m.token.len() - MARKER.len();
-        m.token.insert_str(end, &"\u{a0}".repeat(extra));
-    }
-    m
+    FileMention { label: label.to_string(), reference: sent.clone(), sent, icon, image: None }
 }
 
 /// How a path is sent to the agent: relative to the project where it can be.
@@ -67,18 +41,18 @@ pub(super) fn sent_path(path: &Path, root: Option<&Path>) -> String {
 
 pub(super) fn path_mention(path: &Path, root: Option<&Path>) -> FileMention {
     let label = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-    mention(&label, sent_path(path, root), icon_path(path, path.is_dir()))
+    FileMention { image: image_at(path), ..mention(&label, sent_path(path, root), icon_path(path, path.is_dir())) }
+}
+
+/// `path`, if it's a picture worth previewing.
+pub(super) fn image_at(path: &Path) -> Option<PathBuf> {
+    crate::agent::is_image(&path.to_string_lossy()).then(|| path.to_path_buf())
 }
 
 /// A mention standing for a snippet: drawn as `label`, kept in the transcript as
 /// `reference`, and sending `body` to the agent.
 pub(super) fn snippet(label: &str, reference: String, body: String, icon: SharedString) -> FileMention {
     FileMention { reference, sent: body, ..mention(label, String::new(), icon) }
-}
-
-/// The same snippet under another label, so two snippets never share a token.
-pub(super) fn relabel(m: &FileMention, label: &str) -> FileMention {
-    snippet(label, m.reference.clone(), m.sent.clone(), m.icon.clone())
 }
 
 /// `text` fenced as a code block, with a fence longer than any backtick run inside.
@@ -133,35 +107,6 @@ pub(super) fn diff_lines_mention(path: &Path, root: Option<&Path>, lines: Option
     snippet(&label, reference, body, Glyph::FileDiff.path())
 }
 
-fn utf16(text: &str, byte: usize) -> usize {
-    text[..byte.min(text.len())].encode_utf16().count()
-}
-fn byte(text: &str, utf16: usize) -> usize {
-    let mut units = 0;
-    for (i, c) in text.char_indices() {
-        if units >= utf16 {
-            return i;
-        }
-        units += c.len_utf16();
-    }
-    text.len()
-}
-
-/// Where each mention's token is in `text`, in bytes, in order.
-fn tokens(text: &str, mentions: &[FileMention]) -> Vec<Range<usize>> {
-    let mut found: Vec<Range<usize>> = Vec::new();
-    for m in mentions {
-        for (start, _) in text.match_indices(&m.token) {
-            let range = start..start + m.token.len();
-            if !found.contains(&range) {
-                found.push(range);
-            }
-        }
-    }
-    found.sort_by_key(|r| r.start);
-    found
-}
-
 /// The `@query` being typed before the cursor: where its `@` is, and the query.
 fn query_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
     let before = text.get(..cursor)?;
@@ -172,7 +117,7 @@ fn query_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
     }
     // An `@` inside a word, as in an email address, isn't a mention.
     let prev = before[..at].chars().next_back();
-    prev.is_none_or(|c| c.is_whitespace() || c == '(' || MARKER.starts_with(c)).then_some((at, query))
+    prev.is_none_or(|c| c.is_whitespace() || c == '(' || c == OBJ).then_some((at, query))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -391,12 +336,8 @@ impl Workspace {
                 s.mention_selected = 0;
                 s.mention_scroll.set_offset(point(px(0.), px(0.)));
                 s.mention_dismissed = false;
-                // Forget files a deleted chip pointed at.
                 let input = s.composer.read(cx);
-                let text = input.value().to_string();
-                let typing = query_at(&text, input.cursor()).is_some();
-                s.file_mentions.borrow_mut().retain(|m| text.contains(&m.token));
-                if typing {
+                if query_at(input.value(), input.cursor()).is_some() {
                     s.ensure_mention_index(cx);
                 }
                 cx.notify();
@@ -408,11 +349,10 @@ impl Workspace {
     /// The `@query` before the cursor, when one is being typed: its `@` (bytes) and the query.
     fn mention_query(&self, window: &Window, cx: &App) -> Option<(usize, String)> {
         let input = self.composer.read(cx);
-        if self.mention_dismissed || self.popup.is_some() || !input.focus_handle(cx).is_focused(window) {
+        if self.mention_dismissed || self.popup.is_some() || !input.is_focused(window) {
             return None;
         }
-        let text = input.value();
-        query_at(&text, input.cursor()).map(|(at, q)| (at, q.to_string()))
+        query_at(input.value(), input.cursor()).map(|(at, q)| (at, q.to_string()))
     }
 
     /// Build the project's index in the background, unless a fresh one is there.
@@ -471,18 +411,19 @@ impl Workspace {
         let Some(item) = matches.get(pick.unwrap_or(self.mention_selected).min(matches.len().saturating_sub(1))) else {
             return false;
         };
-        let added = mention(&item.label, item.sent.clone(), match item.kind {
-            Kind::Symbol(_) => Glyph::Braces.path(),
-            Kind::Dir => icon_path(&item.path, true),
-            Kind::File => icon_path(&item.path, false),
-        });
-        let added = fit(added, window);
-        let token = format!("{} ", added.token);
-        self.file_mentions.borrow_mut().push(added);
+        let added = FileMention {
+            image: (item.kind == Kind::File).then(|| image_at(&item.path)).flatten(),
+            ..mention(&item.label, item.sent.clone(), match item.kind {
+                Kind::Symbol(_) => Glyph::Braces.path(),
+                Kind::Dir => icon_path(&item.path, true),
+                Kind::File => icon_path(&item.path, false),
+            })
+        };
+        let mut chip = super::composer::Draft::chip(added);
+        chip.push_text(" ");
         self.composer.update(cx, |input, cx| {
-            let text = input.value().to_string();
-            let range = utf16(&text, at)..utf16(&text, input.cursor());
-            input.replace_text_in_range(Some(range), &token, window, cx);
+            let range = at..input.cursor();
+            input.replace(range, chip, cx);
             input.focus(window, cx);
         });
         self.mention_dismissed = true;
@@ -490,153 +431,9 @@ impl Workspace {
         true
     }
 
-    /// Backspace or Delete beside a chip takes the whole chip.
-    fn delete_chip(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let mentions = self.file_mentions.borrow().clone();
-        self.composer.update(cx, |input, cx| {
-            let Some(selection) = input.selected_text_range(false, window, cx) else { return false };
-            if !selection.range.is_empty() {
-                return false;
-            }
-            let text = input.value().to_string();
-            let cursor = byte(&text, selection.range.start);
-            let hit = tokens(&text, &mentions).into_iter().find(|r| {
-                if back { cursor > r.start && cursor <= r.end } else { cursor >= r.start && cursor < r.end }
-            });
-            let Some(r) = hit else { return false };
-            input.replace_text_in_range(Some(utf16(&text, r.start)..utf16(&text, r.end)), "", window, cx);
-            true
-        })
-    }
-
-    /// Arrow keys step over a chip in one go rather than through its padding.
-    fn step_over_chip(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let mentions = self.file_mentions.borrow().clone();
-        self.composer.update(cx, |input, cx| {
-            let Some(selection) = input.selected_text_range(false, window, cx) else { return false };
-            if !selection.range.is_empty() {
-                return false;
-            }
-            let text = input.value().to_string();
-            let cursor = byte(&text, selection.range.start);
-            let hit = tokens(&text, &mentions).into_iter().find(|r| {
-                if right { cursor >= r.start && cursor < r.end } else { cursor > r.start && cursor <= r.end }
-            });
-            let Some(r) = hit else { return false };
-            let to = if right { r.end } else { r.start };
-            input.set_cursor_position(super::chat::lsp_position(&text, to), window, cx);
-            true
-        })
-    }
-
-    /// Draws each mention as a chip: a border and the file's icon around the
-    /// name the input draws. The input's text starts at its own top-left, so
-    /// `bounds_for_range` places the chips exactly.
-    pub(super) fn chip_overlay(&self, colors: Palette) -> impl IntoElement {
-        let input = self.composer.clone();
-        let mentions = self.file_mentions.clone();
-        let border = Hsla::from(rgb(colors.border));
-        let ink = Hsla::from(rgb(colors.muted));
-        let fill = Hsla::from(rgb(colors.hover));
-        let text_ink = Hsla::from(rgb(colors.text));
-        let chip_font = font(mono());
-        let chip_size = px(crate::theme::mono_size());
-        canvas(
-            |_, _, _| {},
-            move |bounds, _, window, cx| {
-                let mentions = mentions.borrow().clone();
-                if mentions.is_empty() {
-                    return;
-                }
-                let text = input.read(cx).value().to_string();
-                let origin = Bounds { origin: bounds.origin, size: Size::default() };
-                let mut chips = Vec::new();
-                input.update(cx, |state, cx| {
-                    // Once the text overflows and scrolls, positions are no longer known.
-                    let end = utf16(&text, text.len());
-                    let overflowing = state
-                        .bounds_for_range(end..end, origin, window, cx)
-                        .is_none_or(|b| b.bottom() > bounds.bottom() + px(1.));
-                    if overflowing {
-                        return;
-                    }
-                    for range in tokens(&text, &mentions) {
-                        let inner = range.start + MARKER.len()..range.end - MARKER.len();
-                        let lead = inner.start..inner.start + LEAD.len();
-                        // The token's markers and spaces are break points to the
-                        // wrapper, so it can split across rows. A range's bounds
-                        // only hold for one row, so a split chip is left as text.
-                        let last = inner.end - text[..inner.end].chars().next_back().map_or(0, char::len_utf8);
-                        let row_of = |ix: usize, state: &mut InputState, window: &mut Window, cx: &mut Context<InputState>| {
-                            let at = utf16(&text, ix);
-                            state.bounds_for_range(at..at, origin, window, cx).map(|b| b.top())
-                        };
-                        let first_row = row_of(inner.start, state, window, cx);
-                        if first_row.is_none() || first_row != row_of(last, state, window, cx) {
-                            continue;
-                        }
-                        let whole = state.bounds_for_range(utf16(&text, inner.start)..utf16(&text, inner.end), origin, window, cx);
-                        let pad = state.bounds_for_range(utf16(&text, lead.start)..utf16(&text, lead.end), origin, window, cx);
-                        let mention = mentions.iter().find(|m| text[range.clone()] == m.token);
-                        if let (Some(whole), Some(pad), Some(mention)) = (whole, pad, mention) {
-                            chips.push((whole, pad, mention.icon.clone(), mention.label.replace(' ', "\u{a0}")));
-                        }
-                    }
-                });
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    for (whole, pad, icon, label) in chips {
-                        let run = TextRun {
-                            len: label.len(),
-                            font: chip_font.clone(),
-                            color: text_ink,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let line = window.text_system().shape_line(label.into(), chip_size, &[run], None);
-                        // The token is padded to hold the mono name; should fonts have
-                        // changed since, the chip still wraps the whole name.
-                        let right = whole.right().max(pad.right() + line.width + px(6.));
-                        let chip = Bounds::from_corners(whole.origin + point(px(0.), px(1.)), point(right, whole.bottom() - px(1.)));
-                        // Paint over the input's proportional label, then redraw it in
-                        // the configured mono face so composer and transcript chips match.
-                        window.paint_quad(quad(chip, px(4.), fill, px(1.), border, BorderStyle::Solid));
-                        let size = px(12.).min(pad.size.width - px(4.)).max(px(8.));
-                        let at = point(pad.left() + (pad.size.width - size) / 2., chip.center().y - size / 2.);
-                        let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon, TransformationMatrix::unit(), ink, cx);
-                        let _ = line.paint(point(pad.right(), chip.top()), chip.size.height, window, cx);
-                    }
-                });
-            },
-        )
-        .absolute()
-        .inset_0()
-    }
-
-    /// The composer with chip editing and, while `@` is being typed, the list of
-    /// files and symbols to mention above it.
+    /// The composer with, while `@` is being typed, the list of files and
+    /// symbols to mention above it.
     pub(super) fn with_mention_menu(&self, composer: Div, colors: Palette, window: &Window, cx: &mut Context<Self>) -> Div {
-        let composer = composer
-            .capture_action(cx.listener(|s, _: &Backspace, w, cx| {
-                if s.delete_chip(true, w, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|s, _: &Delete, w, cx| {
-                if s.delete_chip(false, w, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|s, _: &MoveLeft, w, cx| {
-                if s.step_over_chip(false, w, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|s, _: &MoveRight, w, cx| {
-                if s.step_over_chip(true, w, cx) {
-                    cx.stop_propagation();
-                }
-            }));
         let Some((_, query)) = self.mention_query(window, cx) else {
             return composer;
         };
@@ -729,6 +526,12 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
+            // Enter is bound to sending in the composer: with the menu open it picks instead.
+            .capture_action(cx.listener(|s, _: &Submit, w, cx| {
+                if s.accept_mention(None, w, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_action(cx.listener(|s, _: &IndentInline, w, cx| {
                 if s.accept_mention(None, w, cx) {
                     cx.stop_propagation();
@@ -747,7 +550,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{byte, code_block, file_lines_mention, query_at, quote_mention, symbols, utf16};
+    use super::{code_block, file_lines_mention, query_at, quote_mention, symbols};
     use std::path::Path;
 
     #[test]
@@ -784,12 +587,5 @@ mod tests {
         let found = symbols("pub struct Workspace {\n    pub fn new() {}\nexport default function App() {}\nclass Foo:\n");
         let names: Vec<_> = found.iter().map(|(n, k, l)| (n.as_str(), *k, *l)).collect();
         assert_eq!(names, [("Workspace", "struct", 1), ("new", "fn", 2), ("App", "function", 3), ("Foo", "class", 4)]);
-    }
-
-    #[test]
-    fn converts_offsets() {
-        let text = "a😀b";
-        assert_eq!(utf16(text, 5), 3);
-        assert_eq!(byte(text, 3), 5);
     }
 }

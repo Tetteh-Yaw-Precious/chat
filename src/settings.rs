@@ -109,7 +109,8 @@ pub struct Settings {
     pub projects: Vec<ProjectEntry>,
     /// Any command that speaks ACP on stdio can be listed here.
     pub agents: Vec<AgentSpec>,
-    /// The agent new threads start with: the last one picked.
+    /// The agent new threads start with in projects that never picked one:
+    /// the last one picked anywhere.
     pub agent: usize,
     /// Interface and code fonts by family name; unset means the default.
     pub ui_font: Option<String>,
@@ -147,6 +148,10 @@ pub struct Settings {
     /// new threads there start on. Chats are under the empty path.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub project_picks: BTreeMap<PathBuf, BTreeMap<String, Picks>>,
+    /// The agent last picked in each project, by name, that new threads there
+    /// start with. Chats are under the empty path.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_agents: BTreeMap<PathBuf, String>,
     /// What an agent that saves a pick as its own default (Codex does) started
     /// on before any pick, by agent name, so projects with no picks keep it.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

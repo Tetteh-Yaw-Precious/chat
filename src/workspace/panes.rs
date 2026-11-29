@@ -55,6 +55,18 @@ pub(super) enum LineSource {
     Diff(PathBuf),
     /// A file's change from the Git panel, staged or not.
     GitDiff(PathBuf, bool),
+    /// A file's change in a commit: the repository's root, the commit, and
+    /// the file's path in it.
+    Commit(PathBuf, String, PathBuf),
+}
+impl LineSource {
+    /// The file the pane shows.
+    pub(super) fn path(&self) -> PathBuf {
+        match self {
+            Self::File(path) | Self::Diff(path) | Self::GitDiff(path, _) => path.clone(),
+            Self::Commit(root, _, path) => root.join(path),
+        }
+    }
 }
 
 /// Whole lines selected in a file or diff pane, by row: a file's line index, or
@@ -336,7 +348,8 @@ fn diff_body(
                 LineKind::Del => (blame.old.as_deref()?, line.old?),
                 _ => (blame.new.as_deref()?, line.new?),
             };
-            blame_note(colors, side, at - 1, c.now)
+            let (this, source, _) = select.as_ref()?;
+            blame_note(colors, side, at - 1, c.now, super::history::BlameHover { this: (*this).clone(), path: source.path() })
         });
         let text = SharedString::from(line.text);
         let pick = select.as_ref().map(|(this, source, _)| Pick { this: (*this).clone(), source: (*source).clone(), line: text.clone(), row: n, linked, text: code_text.clone(), tint: text_tint(colors) });
@@ -541,20 +554,13 @@ fn sideways_track(bounds: Bounds<Pixels>, gutter: f32) -> Bounds<Pixels> {
 
 /// Who last changed a file's line and when, written after the code of the
 /// line the cursor is on; hovering shows the commit.
-pub(super) fn blame_note(colors: Palette, git: &crate::git::FileInfo, i: usize, now: i64) -> Option<AnyElement> {
-    let commit = &git.commits[(*git.blame.get(i)?)?];
-    let (who, tip) = if commit.committed() {
-        let date = chrono::DateTime::from_timestamp(commit.time, 0).map(|d| d.format("%b %-d, %Y").to_string()).unwrap_or_default();
-        (
-            format!("{}, {}", commit.author, ago(now - commit.time)),
-            format!("{} · {} · {}\n{}", &commit.sha[..7.min(commit.sha.len())], commit.author, date, commit.summary),
-        )
-    } else {
-        ("You, not committed yet".to_owned(), "Not committed yet".to_owned())
-    };
+pub(super) fn blame_note(colors: Palette, git: &crate::git::FileInfo, i: usize, now: i64, hover: super::history::BlameHover) -> Option<AnyElement> {
+    let commit = git.commits[(*git.blame.get(i)?)?].clone();
+    let who = if commit.committed() { format!("{}, {}", commit.author, ago(now - commit.time)) } else { "You, not committed yet".to_owned() };
     Some(
         row()
             .id(("blame", i))
+            .debug_selector(|| "blame-note".into())
             .ml(px(48.))
             .gap_1()
             .flex_shrink_0()
@@ -562,13 +568,17 @@ pub(super) fn blame_note(colors: Palette, git: &crate::git::FileInfo, i: usize, 
             .hover(|s| s.text_color(rgb(colors.muted)))
             .child(icon(Glyph::Branch).size(px(12.)))
             .child(who)
-            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            // A card the pointer can cross over to, whose hash opens the commit.
+            .on_hover(move |hovered, window, cx| {
+                let point = window.mouse_position();
+                let _ = hover.this.update(cx, |s, cx| if *hovered { s.blame_hovered(commit.clone(), &hover.path, point, cx) } else { s.blame_left(cx) });
+            })
             .into_any_element(),
     )
 }
 
 /// A span of seconds as a short "how long ago".
-fn ago(seconds: i64) -> String {
+pub(super) fn ago(seconds: i64) -> String {
     let (minute, hour, day) = (60, 3600, 86400);
     match seconds.max(0) {
         s if s < hour => format!("{} min ago", (s / minute).max(1)),
@@ -807,9 +817,7 @@ impl Workspace {
     /// as a whole and sideways under a fixed gutter.
     pub(super) fn diff_pane(&self, key: SharedString, source: LineSource, old: &str, new: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
-        let name = match &source {
-            LineSource::File(path) | LineSource::Diff(path) | LineSource::GitDiff(path, _) => path.to_string_lossy().into_owned(),
-        };
+        let name = source.path().to_string_lossy().into_owned();
         let this = cx.weak_entity();
         let select = Some((&this, &source, self.selected_rows(&source)));
         let decor = Decor { symbol: self.symbol.as_ref(), link: self.servers.link.as_ref(), tints: tints(colors) };
@@ -884,6 +892,10 @@ impl Workspace {
             LineSource::File(path) => self.detached.contains_key(path) || active == Some(&TabKind::File(path.clone())),
             LineSource::Diff(path) => active == Some(&TabKind::Diff(path.clone())),
             LineSource::GitDiff(path, staged) => active == Some(&TabKind::GitDiff(path.clone(), *staged)),
+            LineSource::Commit(root, sha, path) => {
+                active == Some(&TabKind::Commits(root.clone()))
+                    && self.histories.get(root).is_some_and(|h| h.selected.as_ref() == Some(sha) && h.file.as_ref() == Some(path))
+            }
         }
     }
 
@@ -1030,6 +1042,10 @@ impl Workspace {
                 Some(Ok(crate::git::Diff::Text { old, new })) => Some((old.clone(), new.clone())),
                 _ => None,
             },
+            LineSource::Commit(root, sha, path) => match self.histories.get(root)?.diffs.get(&(sha.clone(), path.clone())) {
+                Some(Ok(crate::git::Diff::Text { old, new })) => Some((old.clone(), new.clone())),
+                _ => None,
+            },
         }
     }
 
@@ -1044,7 +1060,8 @@ impl Workspace {
                 let text = picked.iter().map(|l| l.as_ref()).collect::<Vec<&str>>().join("\n");
                 Some(super::mentions::file_lines_mention(path, root, rows.start() + 1, rows.start() + picked.len(), &text))
             }
-            LineSource::Diff(path) | LineSource::GitDiff(path, _) => {
+            LineSource::Diff(_) | LineSource::GitDiff(..) | LineSource::Commit(..) => {
+                let path = &lines.source.path();
                 let (old, new) = self.diff_sides(&lines.source)?;
                 let all = diff_lines(&old, &new);
                 let picked = all.get(*rows.start()..=(*rows.end()).min(all.len().checked_sub(1)?))?;
