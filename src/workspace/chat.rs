@@ -1129,17 +1129,24 @@ impl Workspace {
             260.,
             None,
             |s, weak, _| {
-                // An agent's session holds the conversation, so a thread stays with the one it started on.
+                // Switching a started thread hands it off with a digest of the
+                // conversation; not mid-turn, while the old agent still works.
                 let started = s.current_thread().is_some_and(|t| !t.blocks.is_empty());
+                let busy = s.current_thread().is_some_and(|t| t.is_active());
                 let current = s.current_thread().map(|t| t.agent);
-                let mut entries = vec![Entry::Label(if started { "Agent · fixed once a thread starts" } else { "Agent" }.into())];
+                let label = match (started, busy) {
+                    (true, true) => "Agent · hand off once this turn ends",
+                    (true, false) => "Hand off to",
+                    _ => "Agent",
+                };
+                let mut entries = vec![Entry::Label(label.into())];
                 for (i, spec) in s.settings.agents.iter().enumerate() {
                     let weak = weak.clone();
                     entries.push(Entry::Item(
                         Item::new(spec.name.clone())
                             .icon(super::chrome::agent_glyph(Some(spec)))
                             .checked(current == Some(i))
-                            .disabled(started && current != Some(i))
+                            .disabled(busy && current != Some(i))
                             .on_click(move |_, cx| {
                                 let _ = weak.update(cx, |s, cx| s.set_agent(i, cx));
                             }),
@@ -1374,6 +1381,12 @@ impl Workspace {
                     .child(row().h(px(19.)).child(icon(IconName::Info).size(px(13.)).text_color(rgb(colors.quiet))))
                     .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(text.clone())),
                 Block::SignIn { agent, command } => self.sign_in_block(colors, thread.id, i, agent, command.as_deref()),
+                Block::Handoff { from, to, at, .. } => row()
+                    .py(px(6.))
+                    .gap_2()
+                    .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
+                    .child(meta(colors, format!("Handed off from {from} to {to} · {}", clock(*at, now))))
+                    .child(div().flex_1().h(px(1.)).bg(rgb(colors.border))),
             });
         }
         for (n, queued) in thread.queued.iter().enumerate() {

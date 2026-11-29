@@ -306,6 +306,9 @@ pub enum Block {
     SignIn { agent: String, command: Option<String> },
     /// The close of an agent turn: when it ended and how long the agent worked.
     TurnEnded { at: i64, worked_ms: u64 },
+    /// The thread moved to another agent. `brief` is the digest of everything
+    /// above, sent ahead of the next message so the new agent can pick up.
+    Handoff { from: String, to: String, at: i64, brief: String },
 }
 
 /// The live connection behind a thread. Dropping it stops the agent process.
@@ -440,7 +443,10 @@ impl Thread {
     pub fn notice(&mut self, text: impl Into<String>) {
         self.blocks.push(Block::Notice(text.into()));
     }
-    fn prompt(&mut self, shown: impl Into<SharedString>, prompt: String) {
+    fn prompt(&mut self, shown: impl Into<SharedString>, mut prompt: String) {
+        if let Some(brief) = self.pending_brief() {
+            prompt = format!("{brief}\n\n{prompt}");
+        }
         self.turn_start = self.blocks.len();
         self.blocks.push(Block::User(Message::now(shown)));
         self.turn_began = Some(now_ms());
@@ -451,6 +457,41 @@ impl Thread {
 
     pub fn is_active(&self) -> bool {
         self.state.busy() || self.pending_steer.is_some()
+    }
+
+    /// Move a started thread to another agent. Its session holds the
+    /// conversation and doesn't travel, so the new agent starts a fresh one
+    /// and is sent a digest of the turns so far with the next message.
+    /// `picks` are the model and effort the new agent should start on.
+    pub fn hand_off(&mut self, agent: usize, from: &str, to: &str, picks: Vec<(String, String)>) {
+        let brief = brief(&self.blocks, &self.plan, from, to);
+        self.blocks.push(Block::Handoff { from: from.into(), to: to.into(), at: now_ms(), brief });
+        self.agent = agent;
+        // The old session and its choices mean nothing to the new agent.
+        self.session_id = None;
+        self.settings.clear();
+        self.defaults.clear();
+        self.commands.clear();
+        self.picks = picks;
+        self.usage = None;
+        self.cost = None;
+        self.problem = None;
+        if self.state == ThreadState::Failed {
+            self.state = ThreadState::Idle;
+        }
+        self.turn_start = self.blocks.len();
+    }
+
+    /// The digest of the latest handoff, while nothing has been said since.
+    fn pending_brief(&self) -> Option<&str> {
+        for block in self.blocks.iter().rev() {
+            match block {
+                Block::User(_) => return None,
+                Block::Handoff { brief, .. } => return Some(brief),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The last turn was cut off, by quitting or by a stop, and nothing has
@@ -825,28 +866,33 @@ impl Thread {
 
     /// Every file the agent's finished edits touched, in the order first touched.
     pub fn changes(&self) -> Vec<Change> {
-        let mut changes: Vec<Change> = Vec::new();
-        let done = self.blocks.iter().filter_map(|b| match b {
-            Block::Tool(t) if t.status == Status::Done => Some(&t.diffs),
-            _ => None,
-        });
-        for diff in done.flatten() {
-            match changes.iter_mut().find(|c| c.path == diff.path) {
-                Some(change) => change.new = diff.new.clone(),
-                None => changes.push(Change {
-                    path: diff.path.clone(),
-                    old: diff.old.clone(),
-                    new: diff.new.clone(),
-                    adds: 0,
-                    dels: 0,
-                }),
-            }
-        }
-        for change in &mut changes {
-            (change.adds, change.dels) = count(change.old.as_deref().unwrap_or(""), &change.new);
-        }
-        changes
+        changes_in(&self.blocks)
     }
+}
+
+/// Every file finished edits in `blocks` touched, in the order first touched.
+fn changes_in(blocks: &[Block]) -> Vec<Change> {
+    let mut changes: Vec<Change> = Vec::new();
+    let done = blocks.iter().filter_map(|b| match b {
+        Block::Tool(t) if t.status == Status::Done => Some(&t.diffs),
+        _ => None,
+    });
+    for diff in done.flatten() {
+        match changes.iter_mut().find(|c| c.path == diff.path) {
+            Some(change) => change.new = diff.new.clone(),
+            None => changes.push(Change {
+                path: diff.path.clone(),
+                old: diff.old.clone(),
+                new: diff.new.clone(),
+                adds: 0,
+                dels: 0,
+            }),
+        }
+    }
+    for change in &mut changes {
+        (change.adds, change.dels) = count(change.old.as_deref().unwrap_or(""), &change.new);
+    }
+    changes
 }
 
 /// How a thread's agent has used a file.
@@ -965,6 +1011,122 @@ pub fn tilde(path: &Path) -> String {
     }
 }
 
+/// How much of the earlier conversation a handoff carries, in characters.
+const BRIEF_BUDGET: usize = 60_000;
+const BRIEF_MESSAGE: usize = 4_000;
+const BRIEF_TOOLS: usize = 12;
+
+/// `text` cut to `max` characters, marked when cut.
+fn clip(text: &str, max: usize) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}… [cut]", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// What the agent taking over a thread is told of it: the conversation in
+/// brief (messages and replies, the tools run, questions answered), the plan
+/// and the files changed. Thinking, permissions and notices are left out.
+pub fn brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) -> String {
+    // Each block was the work of the agent named by the next handoff after it.
+    let mut by: Vec<&str> = vec![from; blocks.len()];
+    let mut current = from;
+    for (i, block) in blocks.iter().enumerate().rev() {
+        if let Block::Handoff { from, .. } = block {
+            current = from;
+        }
+        by[i] = current;
+    }
+    let mut entries: Vec<String> = Vec::new();
+    let mut tools: Vec<String> = Vec::new();
+    let mut more_tools = 0;
+    let flush = |entries: &mut Vec<String>, tools: &mut Vec<String>, more: &mut usize| {
+        if !tools.is_empty() {
+            let mut list = std::mem::take(tools).join("\n");
+            if *more > 0 {
+                list.push_str(&format!("\n- …and {more} more"));
+            }
+            entries.push(list);
+            *more = 0;
+        }
+    };
+    for (i, block) in blocks.iter().enumerate() {
+        match block {
+            Block::Tool(t) => {
+                if tools.len() < BRIEF_TOOLS {
+                    let failed = if t.status == Status::Failed { " (failed)" } else { "" };
+                    tools.push(format!("- {}: {}{failed}", kind_name(t.kind), clip(&t.title, 200)));
+                } else {
+                    more_tools += 1;
+                }
+                continue;
+            }
+            Block::Thought(_) | Block::Permission(_) | Block::Notice(_) | Block::SignIn { .. } | Block::TurnEnded { .. } => continue,
+            _ => {}
+        }
+        flush(&mut entries, &mut tools, &mut more_tools);
+        match block {
+            Block::User(m) => entries.push(format!("**User:** {}", clip(&m.text, BRIEF_MESSAGE))),
+            Block::Text(text) if !text.trim().is_empty() => entries.push(format!("**{}:** {}", by[i], clip(text, BRIEF_MESSAGE))),
+            Block::Ask(ask) => {
+                let asked = clip(&ask.message, 500);
+                let answer = match &ask.outcome {
+                    Some(AskOutcome::Answered(answers)) => answers.iter().map(|(q, a)| format!("{q}: {a}")).collect::<Vec<_>>().join("; "),
+                    Some(AskOutcome::Skipped) => "skipped".into(),
+                    _ => "not answered".into(),
+                };
+                entries.push(format!("**{} asked:** {asked}\n**User answered:** {answer}", by[i]));
+            }
+            Block::Handoff { from, to, .. } => entries.push(format!("— handed off from {from} to {to} —")),
+            _ => {}
+        }
+    }
+    flush(&mut entries, &mut tools, &mut more_tools);
+    // Over budget, the oldest turns go, but the first message stays: it
+    // usually says what the thread is for.
+    let mut total: usize = entries.iter().map(|e| e.len() + 2).sum();
+    let mut dropped = 0;
+    while total > BRIEF_BUDGET && entries.len() > 2 {
+        total -= entries.remove(1).len() + 2;
+        dropped += 1;
+    }
+    if dropped > 0 {
+        entries.insert(1, format!("[{dropped} earlier entries left out]"));
+    }
+
+    let mut out = format!(
+        "<handoff>\nThis thread was being worked on by {from} and has been handed to you ({to}). \
+         You didn't see the turns before this, so below is a digest of them. The files on disk \
+         are as {from} left them; read them again rather than trusting the digest for their contents. \
+         Pick up from here; the user's new message follows the digest.\n\n## Conversation\n\n"
+    );
+    out.push_str(&entries.join("\n\n"));
+    if !plan.is_empty() {
+        out.push_str("\n\n## Plan\n\n");
+        for (step, text) in plan {
+            let mark = match step {
+                Step::Done => "[x]",
+                Step::Doing => "[~]",
+                Step::Todo => "[ ]",
+            };
+            out.push_str(&format!("- {mark} {}\n", clip(text, 300)));
+        }
+    }
+    let changes = changes_in(blocks);
+    if !changes.is_empty() {
+        out.push_str(if plan.is_empty() { "\n\n" } else { "\n" });
+        out.push_str("## Files changed in this thread\n\n");
+        for c in changes {
+            let state = if c.old.is_none() { "created" } else { "edited" };
+            out.push_str(&format!("- {} ({state}, +{} −{})\n", c.path.display(), c.adds, c.dels));
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out.push_str("\n</handoff>");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,6 +1172,71 @@ mod tests {
         assert_eq!(t.blocks.len(), 3);
         assert!(matches!(&t.blocks[0], Block::Text(s) if s == "Hello"));
         assert!(matches!(&t.blocks[1], Block::Tool(c) if c.title == "read" && c.status == Status::Done));
+    }
+
+    /// A session whose commands land in the returned receiver.
+    fn listen(t: &mut Thread) -> futures::channel::mpsc::UnboundedReceiver<Command> {
+        let (commands, rx) = futures::channel::mpsc::unbounded();
+        t.session = Some(Session { commands, _driver: Task::ready(()), _listener: Task::ready(()) });
+        rx
+    }
+    fn prompts(rx: &mut futures::channel::mpsc::UnboundedReceiver<Command>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_next().ok().flatten())
+            .filter_map(|c| if let Command::Prompt(p) = c { Some(p) } else { None })
+            .collect()
+    }
+
+    #[test]
+    fn a_handoff_sends_its_brief_once_with_the_next_message() {
+        let mut t = Thread::new(1, 0);
+        t.prompt("make the greeting louder", "make the greeting louder".into());
+        t.apply(edit("1", Status::Done, "hi", "HI"));
+        t.apply(Event::Thought("secret musing".into()));
+        t.apply(Event::Text("Made it louder.".into()));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        t.session_id = Some("claude-session".into());
+        t.hand_off(1, "Claude Code", "Codex", vec![("model".into(), "gpt".into())]);
+        assert_eq!((t.agent, t.session_id.as_deref(), t.picks.len()), (1, None, 1));
+        assert!(matches!(t.blocks.last(), Some(Block::Handoff { from, to, .. }) if from == "Claude Code" && to == "Codex"));
+
+        let mut rx = listen(&mut t);
+        t.submit("now add a wave", "now add a wave".into(), false);
+        let sent = prompts(&mut rx);
+        assert_eq!(sent.len(), 1);
+        let first = &sent[0];
+        assert!(first.starts_with("<handoff>") && first.ends_with("</handoff>\n\nnow add a wave"), "{first}");
+        assert!(first.contains("**User:** make the greeting louder"));
+        assert!(first.contains("**Claude Code:** Made it louder."));
+        assert!(first.contains("## Files changed") && first.contains("a.rs (edited, +1 −1)"));
+        assert!(!first.contains("secret musing"), "thinking stays behind");
+        assert!(matches!(t.blocks.last(), Some(Block::User(m)) if m.text.as_ref() == "now add a wave"), "the transcript shows only what was typed");
+
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        t.submit("thanks", "thanks".into(), false);
+        assert_eq!(prompts(&mut rx), ["thanks"], "the brief goes once");
+    }
+
+    #[test]
+    fn a_brief_names_who_said_what_across_handoffs_and_keeps_the_first_message() {
+        let mut t = Thread::new(1, 0);
+        t.prompt("the goal", "the goal".into());
+        t.apply(Event::Text("from claude".into()));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        t.hand_off(1, "Claude Code", "Codex", Vec::new());
+        t.prompt("go on", "go on".into());
+        t.apply(Event::Text("from codex".into()));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        let b = brief(&t.blocks, &[], "Codex", "Claude Code");
+        assert!(b.contains("**Claude Code:** from claude") && b.contains("**Codex:** from codex"), "{b}");
+        assert!(b.contains("— handed off from Claude Code to Codex —"));
+        assert_eq!(b.matches("<handoff>").count(), 1, "an earlier brief isn't nested");
+
+        let long = "x".repeat(BRIEF_MESSAGE);
+        for _ in 0..40 {
+            t.blocks.push(Block::Text(long.clone()));
+        }
+        let b = brief(&t.blocks, &[], "Codex", "Claude Code");
+        assert!(b.len() < BRIEF_BUDGET + 2_000 && b.contains("**User:** the goal") && b.contains("earlier entries left out"));
     }
 
     #[test]

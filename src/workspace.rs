@@ -1345,17 +1345,22 @@ impl Workspace {
         self.save_soon(cx);
         cx.notify();
     }
-    /// Switch the current thread to another agent. Only a thread with no history
-    /// can: an agent's session holds the conversation, and it doesn't travel.
+    /// Switch the current thread to another agent. A blank thread just changes
+    /// hands; a started one is handed off: the new agent opens a fresh session
+    /// and gets a digest of the conversation with the next message. Not while
+    /// a turn runs, since the old agent is still at work.
     fn set_agent(&mut self, agent: usize, cx: &mut Context<Self>) {
         self.settings.agent = agent;
         let _ = self.settings.save();
         let (project, index) = (self.project, self.thread);
         let picks = self.starting_picks(project, agent);
-        if let Some(thread) = self.current_thread_mut()
-            && thread.blocks.is_empty()
-            && thread.agent != agent
-        {
+        let to = self.settings.agents.get(agent).map(|a| a.name.clone());
+        let from = self.current_thread().and_then(|t| self.settings.agents.get(t.agent)).map(|a| a.name.clone());
+        let Some(thread) = self.current_thread_mut() else { return cx.notify() };
+        if thread.agent == agent || thread.unloaded || thread.is_active() {
+            return cx.notify();
+        }
+        if thread.blocks.is_empty() {
             thread.agent = agent;
             // The old agent's session and choices mean nothing to the new one:
             // reconnecting would try to resume that session and carry over its
@@ -1363,8 +1368,12 @@ impl Workspace {
             thread.session_id = None;
             thread.settings.clear();
             thread.picks = picks;
-            self.connect(project, index, cx);
+        } else {
+            let (Some(from), Some(to)) = (from, to) else { return cx.notify() };
+            thread.hand_off(agent, &from, &to, picks);
+            self.save_soon(cx);
         }
+        self.connect(project, index, cx);
         cx.notify();
     }
     /// Change a session setting (model, effort, mode) on the live session.
