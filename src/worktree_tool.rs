@@ -242,7 +242,9 @@ fn describe_browser() -> Vec<Value> {
             "Start a prototyping canvas: a board of screens (artboards) the user sees beside the chat, like a design \
              tool. Use it whenever the user asks for screens, mockups, a prototype or a design to look at. Makes \
              .chat/canvases/<name>/ in the project with canvas.json, tokens.css and kit.css, opens it in the browser \
-             tab, and returns the framework to follow: read it before writing anything.",
+             tab, and returns the framework to follow: read it before writing anything. The screens are HTML, \
+             even for a native mobile app: get the native look in HTML, never by building and screenshotting a real \
+             app (Xcode, SwiftUI, Android, Flutter, React Native).",
             json!({
                 "name": {"type": "string", "description": "A short name for what's designed, e.g. \"Recipe app\"."},
                 "platform": {"type": "string", "enum": ["mobile", "web"], "description": "A phone/tablet app, or a website/web app."}

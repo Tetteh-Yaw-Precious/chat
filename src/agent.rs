@@ -629,7 +629,10 @@ selector, markup, styles and a picture of it.
 
 When the user asks for screens, mockups, a prototype or a design to look at (for example \"design the screens for a \
 recipe app\"), make them on a prototyping canvas rather than as loose files: call canvas_create (or canvas_open to \
-continue one); it returns the framework to follow.
+continue one); it returns the framework to follow. The canvas's HTML screens are the prototype, even for a \
+native mobile app: go straight to them. Get a native look in the HTML itself, following the platform's \
+conventions. Don't build and run a real app (Xcode, SwiftUI, Android Studio, Flutter, React Native) to screenshot \
+in a simulator or copy onto the canvas, unless the user asks for one.
 
 When you search files from the shell, prefer ripgrep (`rg`) over `grep`: it respects .gitignore, skips binaries \
 and is faster on large trees. Fall back to `grep` only if `rg` is not installed.";
