@@ -388,6 +388,8 @@ pub struct Workspace {
     git_repo: Option<PathBuf>,
     /// Text selected in the transcript.
     selection: select::Shared,
+    /// Transcript text quoted into a draft, marked until the chip goes or is sent.
+    quote_marks: Vec<select::QuoteMark>,
     /// Lines selected in a file or diff pane.
     line_selection: Option<panes::LineSelection>,
     /// Text selected in a file or diff pane, and which pane it is in.
@@ -647,6 +649,7 @@ impl Workspace {
             amend_drop: HashSet::new(),
             git_repo: None,
             selection: Rc::default(),
+            quote_marks: Vec::new(),
             line_selection: None,
             code_text: Rc::default(),
             code_text_source: None,
@@ -1735,7 +1738,9 @@ impl Workspace {
         if thread.blocks.is_empty() {
             thread.title = title.lines().next().unwrap_or_default().to_string().into();
         }
+        let id = thread.id;
         thread.submit(shown, text, mode == FollowUpMode::Steer);
+        self.quote_marks.retain(|m| m.thread != id);
         self.clear_composer = true;
         self.clear_browser_notes(cx);
         self.active = 0;

@@ -39,6 +39,8 @@ pub struct Palette {
     pub red: u32,
     /// Slash commands in the composer.
     pub pink: u32,
+    /// Thread text quoted in the message being written.
+    pub rose: u32,
     pub selected: u32,
     pub hover: u32,
     pub primary_text: u32,
@@ -85,6 +87,7 @@ impl Palette {
                 orange: 0xf0883e,
                 red: 0xe06c75,
                 pink: 0xf472b6,
+                rose: 0xfb7185,
                 selected: 0x2f3d52,
                 hover: 0x33373f,
                 primary_text: 0x1e2127,
@@ -121,6 +124,7 @@ impl Palette {
                 orange: 0xd9620f,
                 red: 0xc2414b,
                 pink: 0xdb2777,
+                rose: 0xe11d48,
                 selected: 0xe2e8f1,
                 hover: 0xebebed,
                 primary_text: 0xffffff,

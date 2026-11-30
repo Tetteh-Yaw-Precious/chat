@@ -164,7 +164,6 @@ impl Composer {
         self.doc.content()
     }
 
-    #[cfg(test)]
     pub(super) fn chips(&self) -> &[FileMention] {
         self.doc.chips()
     }

@@ -29,6 +29,29 @@ pub struct Selection {
     pub reveal: Option<Reveal>,
     /// A paragraph just brought into view, lit for a moment.
     pub flash: Option<Flash>,
+    /// Parts of the thread quoted in the message being written, marked where
+    /// they show. Set afresh each render from the composer's quote chips.
+    pub quotes: Vec<Quote>,
+}
+
+/// A quote chip added from the transcript and the text it came from, kept
+/// while the chip stays in its thread's draft (matched by what it sends).
+pub struct QuoteMark {
+    pub thread: usize,
+    pub sent: String,
+    pub start: Point2,
+    pub end: Point2,
+}
+
+/// Quoted text: its two ends in order, the tint over it, and the colours of
+/// the edge and flag at its end (`badge`) and of the glyph on the flag.
+#[derive(Clone)]
+pub struct Quote {
+    pub start: Point2,
+    pub end: Point2,
+    pub tint: Hsla,
+    pub badge: Hsla,
+    pub glyph: Hsla,
 }
 
 /// Where a picked search result sits: its block, which of the block's
@@ -96,12 +119,19 @@ impl Selection {
     /// The part of a segment's text that is selected.
     fn range(&self, key: Key, len: usize) -> Option<Range<usize>> {
         let (start, end) = self.ordered()?;
-        if key < start.0 || key > end.0 {
-            return None;
+        span_range((start, end), key, len)
+    }
+    /// The selection's ends in order, for marking it as quoted: an end at the
+    /// very start of a segment is moved back to the end of the one before, so
+    /// the mark stops where the selected text does.
+    pub fn quoted_span(&self) -> Option<(Point2, Point2)> {
+        let (start, mut end) = self.span()?;
+        if end.1 == 0 && end.0 > start.0 {
+            if let Some((key, segment)) = self.segments.range(start.0..end.0).next_back() {
+                end = (*key, segment.text.len());
+            }
         }
-        let from = if key == start.0 { start.1 } else { 0 };
-        let to = if key == end.0 { end.1 } else { len };
-        (from < to).then_some(from..to.min(len))
+        Some((start, end))
     }
     /// The selected text, a line per segment.
     pub fn text(&self) -> Option<String> {
@@ -215,6 +245,16 @@ impl Selection {
     }
 }
 
+/// The part of a segment's text between `start` and `end`.
+fn span_range((start, end): (Point2, Point2), key: Key, len: usize) -> Option<Range<usize>> {
+    if key < start.0 || key > end.0 {
+        return None;
+    }
+    let from = if key == start.0 { start.1 } else { 0 };
+    let to = if key == end.0 { end.1 } else { len };
+    (from < to.min(len)).then_some(from..to.min(len))
+}
+
 fn offset(segment: &Segment, position: Point<Pixels>) -> usize {
     match segment.layout.index_for_position(position) {
         Ok(i) | Err(i) => i.min(segment.text.len()),
@@ -284,7 +324,7 @@ impl Element for Selectable {
         window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), hitbox: &mut Hitbox, window: &mut Window, cx: &mut App) {
-        let (range, found, flash) = {
+        let (range, found, flash, quoted) = {
             let mut state = self.state.borrow_mut();
             state.segments.insert(self.key, Segment { layout: self.layout.clone(), bounds, text: self.text.clone() });
             if state.flash.as_ref().is_some_and(|f| f.strength() <= 0.) {
@@ -305,7 +345,10 @@ impl Element for Selectable {
                     .collect(),
                 None => Vec::new(),
             };
-            (state.range(self.key, self.text.len()), found, flash)
+            let len = self.text.len();
+            let quoted: Vec<(Range<usize>, Quote)> =
+                state.quotes.iter().filter_map(|q| span_range((q.start, q.end), self.key, len).map(|r| (r, q.clone()))).collect();
+            (state.range(self.key, len), found, flash, quoted)
         };
         if self.cursor {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
@@ -330,6 +373,18 @@ impl Element for Selectable {
                 window.paint_quad(fill(rect, tint).corner_radii(px(2.)));
             }
         }
+        // Quoted in the message being written: tinted rose, with a solid edge
+        // where the quote ends and a flag mounted on it.
+        for (range, quote) in quoted {
+            for rect in highlight(&self.layout, bounds, range.clone()) {
+                window.paint_quad(fill(rect, quote.tint).corner_radii(px(2.)));
+            }
+            if self.key == quote.end.0
+                && let Some(at) = self.layout.position_for_index(range.end)
+            {
+                paint_flag(window, cx, at, self.layout.line_height(), &quote);
+            }
+        }
         // Over the text, not under it: runs with their own background (inline
         // code, symbol marks) paint with the glyphs and would hide it.
         if let Some(range) = range {
@@ -338,6 +393,23 @@ impl Element for Selectable {
             }
         }
     }
+}
+
+/// The quote's end: a solid edge down its last line, with a flag mounted on
+/// top of it, flying right, a comment glyph on the cloth.
+fn paint_flag(window: &mut Window, cx: &mut App, at: Point<Pixels>, line: Pixels, quote: &Quote) {
+    use gpui_component::IconNamed;
+    let pole = px(2.);
+    let (cloth_w, cloth_h) = (px(17.), px(13.));
+    let top = at.y - cloth_h + px(2.);
+    window.paint_quad(fill(Bounds::from_corners(point(at.x, top), point(at.x + pole, at.y + line)), quote.badge));
+    let cloth = Bounds::new(point(at.x, top), size(cloth_w, cloth_h));
+    window.paint_quad(
+        fill(cloth, quote.badge).corner_radii(Corners { top_left: px(2.), top_right: px(4.), bottom_right: px(4.), bottom_left: px(0.) }),
+    );
+    let glyph_side = px(8.);
+    let glyph = Bounds::new(point(cloth.left() + pole + (cloth_w - pole - glyph_side) / 2., cloth.top() + (cloth_h - glyph_side) / 2.), size(glyph_side, glyph_side));
+    let _ = window.paint_svg(glyph, crate::icons::Glyph::Message.path(), TransformationMatrix::unit(), quote.glyph, cx);
 }
 
 /// Rectangles covering `range` of the laid-out text, a line at a time.
@@ -359,7 +431,18 @@ fn highlight(layout: &TextLayout, bounds: Bounds<Pixels>, range: Range<usize>) -
 
 #[cfg(test)]
 mod tests {
-    use super::word;
+    use super::{span_range, word};
+
+    #[test]
+    fn quotes_cover_their_part_of_each_segment() {
+        let span = (((1, 2), 4), ((3, 0), 6));
+        assert_eq!(span_range(span, (1, 1), 10), None, "before it");
+        assert_eq!(span_range(span, (1, 2), 10), Some(4..10), "where it starts");
+        assert_eq!(span_range(span, (2, 0), 8), Some(0..8), "the whole of one between");
+        assert_eq!(span_range(span, (3, 0), 3), Some(0..3), "an end past the text stops at it");
+        assert_eq!(span_range(span, (3, 1), 10), None, "after it");
+        assert_eq!(span_range((((0, 0), 5), ((0, 0), 5)), (0, 0), 9), None, "nothing between equal ends");
+    }
 
     #[test]
     fn words_stop_at_punctuation() {

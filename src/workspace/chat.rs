@@ -407,7 +407,15 @@ impl Workspace {
         let picked = editing.and_then(|path| self.edit_selection(&path, cx));
         let added = match picked.or_else(|| self.line_selection.take()).or_else(|| self.code_text_lines()) {
             Some(lines) => self.lines_mention(&lines),
-            None => self.selection.borrow().text().filter(|t| !t.trim().is_empty()).map(|t| super::mentions::quote_mention(&t)),
+            None => {
+                let selection = self.selection.borrow();
+                let quote = selection.text().filter(|t| !t.trim().is_empty()).map(|t| super::mentions::quote_mention(&t));
+                // Marked in the transcript while the chip stays in the draft.
+                if let (Some(quote), Some((start, end)), Some(thread)) = (&quote, selection.quoted_span(), self.current_thread()) {
+                    self.quote_marks.push(super::select::QuoteMark { thread: thread.id, sent: quote.sent.clone(), start, end });
+                }
+                quote
+            }
         };
         self.selection.borrow_mut().clear();
         self.code_text.borrow_mut().clear();
@@ -415,6 +423,21 @@ impl Workspace {
             Some(added) => self.insert_mention(added, window, cx),
             None => cx.notify(),
         }
+    }
+
+    /// Hand the transcript the parts of this thread quoted in its draft, so they
+    /// draw tinted rose with a flag at their end.
+    fn mark_quotes(&self, thread: usize, colors: Palette, cx: &App) {
+        let chips = self.composer.read(cx).chips();
+        // The composer shows this thread's draft once it has been put back.
+        let live = self.draft_owner == Some(thread) && !self.restore_draft;
+        let rose = Hsla::from(rgb(colors.rose));
+        self.selection.borrow_mut().quotes = self
+            .quote_marks
+            .iter()
+            .filter(|m| live && m.thread == thread && chips.iter().any(|c| c.sent == m.sent))
+            .map(|m| super::select::Quote { start: m.start, end: m.end, tint: rose.opacity(0.2), badge: rose, glyph: Hsla::from(rgb(colors.panel)) })
+            .collect();
     }
 
     /// The floating "Add to chat" button over a selection.
@@ -1261,6 +1284,7 @@ impl Workspace {
         // A picked search result is found among them too.
         self.resolve_reveal(window, colors);
         self.selection.borrow_mut().forget_layout();
+        self.mark_quotes(thread.id, colors, cx);
         let mut list = col().px_5().pt_3().pb_5().gap(px(6.)).map(|s| {
             if available > px(0.) { s.w(available.min(px(COLUMN))) } else { s.w_full().max_w(px(COLUMN)) }
         });
