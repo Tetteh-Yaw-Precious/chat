@@ -1601,8 +1601,9 @@ fn finds_files_by_name(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
-/// ⌘ , opens settings with the search box taking the keys; typing filters
-/// across sections, and esc closes the dialog even from the search box.
+/// ⌘ , opens settings in a window of its own with the search box taking the
+/// keys; typing filters across sections, and esc closes the window even from
+/// the search box.
 #[gpui::test]
 fn searches_and_closes_settings(cx: &mut TestAppContext) {
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
@@ -1610,19 +1611,29 @@ fn searches_and_closes_settings(cx: &mut TestAppContext) {
     let mut d = boot(cx, &config);
     d.settle();
     d.keys("cmd-,");
-    assert!(d.read(|s| s.prefs_open));
+    let handle = d.read(|s| s.prefs_window).expect("settings open in a window");
+    // ⌘ , again brings that window forward rather than opening another.
+    d.keys("cmd-,");
+    assert!(d.read(|s| s.prefs_window == Some(handle)));
+    assert_eq!(d.cx.windows().len(), 2);
+    let mut prefs = VisualTestContext::from_window(handle, d.cx);
     let search = d.read(|s| s.prefs_search.clone());
-    let focused = d.cx.update(|window, cx| gpui::Focusable::focus_handle(search.read(cx), cx).is_focused(window));
+    let focused = prefs.update(|window, cx| gpui::Focusable::focus_handle(search.read(cx), cx).is_focused(window));
     assert!(focused, "the search box takes the keys");
     // In one go: gpui keeps the bounds of rows drawn in earlier frames, so a
     // letter at a time would leave every row's behind.
-    d.cx.update(|window, cx| search.update(cx, |i, cx| i.set_value("indent", window, cx)));
-    d.settle();
+    prefs.update(|window, cx| search.update(cx, |i, cx| i.set_value("indent", window, cx)));
+    prefs.run_until_parked();
+    prefs.update(|window, _| window.refresh());
+    prefs.run_until_parked();
     // The matching row drew, from another section; the others didn't.
-    assert!(d.cx.debug_bounds("pref-row:Indent guides").is_some());
-    assert!(d.cx.debug_bounds("pref-row:Tab width").is_none());
-    d.keys("escape");
-    assert!(d.read(|s| !s.prefs_open));
+    assert!(prefs.debug_bounds("pref-row:Indent guides").is_some());
+    assert!(prefs.debug_bounds("pref-row:Tab width").is_none());
+    prefs.simulate_keystrokes("escape");
+    prefs.run_until_parked();
+    d.settle();
+    assert!(d.read(|s| !s.prefs_open && s.prefs_window.is_none()));
+    assert_eq!(d.cx.windows().len(), 1);
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 

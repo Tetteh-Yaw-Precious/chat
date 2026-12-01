@@ -23,6 +23,7 @@ mod missions;
 mod new_project;
 mod panes;
 mod retro_mac;
+mod self_update;
 mod preferences;
 mod remote;
 mod search;
@@ -331,7 +332,13 @@ pub struct Workspace {
     dismissed: Option<(&'static str, Instant)>,
     /// Where each popover trigger was last painted.
     anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    /// Settings, in a window of its own: open (or on its way), and its window once up.
+    /// Chat's own repository, when it's one of the projects, and whether a
+    /// build of it is being installed.
+    own_repo: Option<PathBuf>,
+    installing: bool,
     prefs_open: bool,
+    prefs_window: Option<AnyWindowHandle>,
     prefs_focus: FocusHandle,
     /// The settings page showing, the search across them, and the page's scroll.
     prefs_section: preferences::Section,
@@ -628,7 +635,10 @@ impl Workspace {
             popup_anchor: None,
             dismissed: None,
             anchors: Rc::default(),
+            own_repo: None,
+            installing: false,
             prefs_open: false,
+            prefs_window: None,
             prefs_focus: cx.focus_handle(),
             prefs_section: Default::default(),
             prefs_search,
@@ -761,6 +771,7 @@ impl Workspace {
         workspace.start_git_watch(window, cx);
         workspace.listen_for_notification_clicks(window, cx);
         workspace.remote_init(cx);
+        workspace.find_own_repo(cx);
         cx.observe_window_activation(window, |s, window, cx| {
             s.window_active = window.is_window_active();
             // Leaving the window is a change of focus too.
@@ -2138,11 +2149,11 @@ impl Workspace {
             s.popup = None;
             s.dismissed = s.popup_anchor.take().map(|a| (a, Instant::now()));
             // Back to where the menu was opened from.
-            if s.main_window.is_some_and(|main| main != window.window_handle()) {
+            if s.prefs_window == Some(window.window_handle()) {
+                s.prefs_focus.focus(window);
+            } else if s.main_window.is_some_and(|main| main != window.window_handle()) {
                 // A detached file's window: back to its code.
                 s.focus.focus(window);
-            } else if s.prefs_open {
-                s.prefs_focus.focus(window);
             } else if s.renaming.is_some() {
                 // The menu's Rename item has just put the caret in the name field.
             } else if s.dismissed.is_some_and(|(a, _)| a == lsp::LOCATIONS) {
@@ -2544,7 +2555,6 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(main)),
             )
             .child(self.status(cx))
-            .when(self.prefs_open, |root| root.child(self.preferences_view(cx)))
             .when_some(self.effort_open.then(|| self.effort_view(cx)).flatten(), |root, view| {
                 let at = self.anchors.borrow().get("effort").map(|b| b.top_right() - point(px(0.), px(6.)));
                 root.child(

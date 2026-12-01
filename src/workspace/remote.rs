@@ -958,7 +958,7 @@ impl Workspace {
                 lit,
                 self.remote.connected_devices(),
                 (!self.remote.open).then_some("Remote devices"),
-                true,
+                if self.own_repo.is_some() { super::chrome::Cap::Middle } else { super::chrome::Cap::Top },
             )
                 .on_click(cx.listener(|s, _, _, cx| s.toggle_remote(cx))),
         )

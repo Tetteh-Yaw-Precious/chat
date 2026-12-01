@@ -51,8 +51,6 @@ pub struct Palette {
     pub amber_tint: u32,
     pub red_tint: u32,
     pub popover: u32,
-    /// Dims the window behind a dialog.
-    pub scrim: u32,
     pub popover_hover: u32,
     pub popover_border: u32,
     /// Large areas of state color (usage meters), lighter than the text colors in light mode.
@@ -98,7 +96,6 @@ impl Palette {
                 amber_tint: 0x3b3427,
                 red_tint: 0x3e2b2f,
                 popover: 0x2e3138,
-                scrim: 0x0000005c,
                 popover_hover: 0x3b3f48,
                 popover_border: 0x434852,
                 fill_blue: 0x74ade8,
@@ -135,7 +132,6 @@ impl Palette {
                 amber_tint: 0xfbf3e3,
                 red_tint: 0xfbe9ea,
                 popover: 0xf5f5f6,
-                scrim: 0x0000001f,
                 popover_hover: 0xe5e5e8,
                 popover_border: 0xd8d8dc,
                 fill_blue: 0x7fa9ef,

@@ -15,6 +15,14 @@ use gpui_component::{
 
 /// One end of the pill at the foot of the rail (`top` or bottom), lit in blue
 /// when `lit`, with a count in the corner when `count` isn't zero.
+/// Where a rail button sits in its pill, which decides the corners it rounds.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Cap {
+    Top,
+    Middle,
+    Bottom,
+}
+
 pub(super) fn rail_button(
     colors: Palette,
     id: &'static str,
@@ -22,7 +30,7 @@ pub(super) fn rail_button(
     lit: bool,
     count: usize,
     tip: Option<&'static str>,
-    top: bool,
+    cap: Cap,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -31,8 +39,8 @@ pub(super) fn rail_button(
         .flex()
         .items_center()
         .justify_center()
-        .when(top, |s| s.rounded_t_full())
-        .when(!top, |s| s.rounded_b_full())
+        .when(cap == Cap::Top, |s| s.rounded_t_full())
+        .when(cap == Cap::Bottom, |s| s.rounded_b_full())
         .when(lit, |s| s.bg(rgb(colors.selected)))
         .text_color(rgb(if lit { colors.blue } else { colors.muted }))
         .cursor_pointer()
@@ -786,15 +794,19 @@ impl Workspace {
             )
             .child(
                 col().flex_shrink_0().items_center().pb(px(8.)).child(
-                    // Remote devices over Settings, one pill split by a hairline.
+                    // Install-and-restart (in Chat's own repository), remote
+                    // devices and Settings: one pill split by hairlines.
                     col()
                         .w(px(28.))
                         .rounded_full()
                         .bg(rgb(colors.hover))
+                        .when_some(self.install_button(cx), |pill, install| {
+                            pill.child(install).child(div().mx(px(6.)).h(px(1.)).bg(rgb(colors.border)))
+                        })
                         .child(self.remote_button(cx))
                         .child(div().mx(px(6.)).h(px(1.)).bg(rgb(colors.border)))
                         .child(
-                            rail_button(colors, "open-prefs", IconName::Settings, false, 0, Some("Settings · ⌘ ,"), false)
+                            rail_button(colors, "open-prefs", IconName::Settings, false, 0, Some("Settings · ⌘ ,"), Cap::Bottom)
                                 .on_click(cx.listener(|s, _, w, cx| s.open_prefs(&OpenPreferences, w, cx))),
                         ),
                 ),

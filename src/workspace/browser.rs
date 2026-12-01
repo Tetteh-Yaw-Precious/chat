@@ -1066,7 +1066,7 @@ impl Workspace {
     /// Show the page whose tab is active and hide the rest; all of them while
     /// a menu or card of the app's own is open, as those would be drawn under it.
     pub(super) fn sync_browsers(&self, cx: &mut Context<Self>) {
-        let covered = self.popup.is_some() || self.renaming.is_some() || self.prefs_open || self.dashboard.is_some();
+        let covered = self.popup.is_some() || self.renaming.is_some() || self.dashboard.is_some();
         let active = match self.tabs.get(self.active).map(|t| &t.kind) {
             Some(TabKind::Browser(id)) if !covered => Some(*id),
             _ => None,

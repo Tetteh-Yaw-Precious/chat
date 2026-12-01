@@ -8,7 +8,7 @@ use crate::{
     theme::{DEFAULT_MONO, SYSTEM_UI},
 };
 use gpui_component::{
-    Disableable, IconName, Sizable,
+    Disableable, IconName, Root, Sizable, TitleBar,
     button::{Button, ButtonVariants},
     kbd::Kbd,
     radio::Radio,
@@ -176,13 +176,79 @@ fn picker(colors: Palette, id: &'static str, family: SharedString, label: Shared
 }
 
 impl Workspace {
-    pub(super) fn open_prefs(&mut self, _: &OpenPreferences, window: &mut Window, cx: &mut Context<Self>) {
-        self.prefs_open = true;
+    /// Open settings in a window of its own, or bring that window forward.
+    pub(super) fn open_prefs(&mut self, _: &OpenPreferences, _: &mut Window, cx: &mut Context<Self>) {
         self.popup = None;
-        self.prefs_search.update(cx, |s, cx| {
-            s.set_value("", window, cx);
-            s.focus(window, cx);
+        if let Some(window) = self.prefs_window {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+            });
+            return;
+        }
+        if self.prefs_open {
+            // On its way.
+            return;
+        }
+        self.prefs_open = true;
+        // Opened once this update is over: the window draws the workspace
+        // straight away, and can't while it's being updated.
+        let workspace = cx.entity();
+        cx.defer(move |cx| {
+            let bounds = Bounds::centered(None, size(px(SIDEBAR + PAGE + 64.), px(680.)), cx);
+            let build = {
+                let workspace = workspace.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    window.set_window_title("Settings");
+                    crate::theme::sync(window, cx);
+                    window.observe_window_appearance(crate::theme::sync).detach();
+                    // The search box belongs to this window, made fresh with it.
+                    let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
+                    workspace.update(cx, |s, cx| {
+                        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+                        s.prefs_search = search.clone();
+                        s.prefs_page_scroll.set_offset(point(px(0.), px(0.)));
+                    });
+                    search.update(cx, |s, cx| s.focus(window, cx));
+                    let view = cx.new(|_| PreferencesWindow { workspace: workspace.clone() });
+                    let (weak, here) = (workspace.downgrade(), window.window_handle());
+                    cx.observe_release(&view, move |_, cx| {
+                        let _ = weak.update(cx, |s, cx| s.prefs_closed(here, cx));
+                    })
+                    .detach();
+                    cx.new(|cx| Root::new(view, window, cx))
+                }
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitleBar::title_bar_options()),
+                window_min_size: Some(size(px(SIDEBAR + 420.), px(360.))),
+                is_minimizable: false,
+                ..Default::default()
+            };
+            let opened = cx.open_window(options, build);
+            workspace.update(cx, |s, cx| {
+                match opened {
+                    Ok(handle) => s.prefs_window = Some(handle.into()),
+                    Err(e) => {
+                        eprintln!("couldn't open the settings window: {e}");
+                        s.prefs_open = false;
+                    }
+                }
+                cx.notify();
+            });
         });
+    }
+    /// The settings window has gone, closed by its button, ⌘ W or esc.
+    fn prefs_closed(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
+        if self.prefs_window.is_some_and(|w| w != window) {
+            return;
+        }
+        self.prefs_open = false;
+        self.prefs_window = None;
+        if self.popup_window == Some(window) {
+            self.popup = None;
+            self.popup_window = None;
+        }
         cx.notify();
     }
     /// Show `section`'s page, leaving any search.
@@ -193,19 +259,18 @@ impl Workspace {
         cx.notify();
     }
     /// Open the settings file itself in a tab, for what has no control here.
-    fn edit_settings_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_settings_file(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = crate::settings::dir().map(|d| d.join("settings.json")) else { return };
         if !path.exists() {
             let _ = self.settings.save();
         }
-        self.close_prefs(window, cx);
         self.open(TabKind::File(path), cx);
-    }
-    fn close_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prefs_open = false;
-        self.popup = None;
-        self.composer.update(cx, |c, cx| c.focus(window, cx));
-        cx.notify();
+        // The tab is in the main window: bring that forward, settings staying open behind it.
+        if let Some(main) = self.main_window {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, window, _| window.activate_window());
+            });
+        }
     }
     /// Pick a font for `role`; `None` goes back to the default. Saved at once.
     fn set_font(&mut self, role: FontRole, family: Option<String>, cx: &mut Context<Self>) {
@@ -717,15 +782,15 @@ impl Workspace {
             .flex_shrink_0()
             .h_full()
             .bg(rgb(colors.chrome))
-            // `overflow_hidden` on the dialog clips to a rectangle, not its
-            // rounded corners, so match them here (dialog radius minus its border).
-            .rounded_l(px(11.))
             .border_r_1()
             .border_color(rgb(colors.border))
             .child(
-                div().p_3().child(
+                // A flex row the input grows across: its own full width is a
+                // percentage, which doesn't resolve against this column.
+                row().p_3().child(
                     gpui_component::input::Input::new(&self.prefs_search)
                         .small()
+                        .flex_1()
                         .prefix(icon(IconName::Search).text_color(rgb(colors.muted)))
                         .cleanable(true),
                 ),
@@ -746,7 +811,8 @@ impl Workspace {
             )
     }
 
-    pub(super) fn preferences_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The sidebar and the page, filling the settings window.
+    fn preferences_view(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let query = self.prefs_search.read(cx).value().trim().to_lowercase();
         let searching = !query.is_empty();
@@ -813,14 +879,6 @@ impl Workspace {
                             .outline()
                             .small()
                             .on_click(cx.listener(|s, _, w, cx| s.edit_settings_file(w, cx))),
-                    )
-                    .child(
-                        Button::new("close-prefs")
-                            .icon(IconName::Close)
-                            .ghost()
-                            .small()
-                            .tooltip("Close · esc")
-                            .on_click(cx.listener(|s, _, w, cx| s.close_prefs(w, cx))),
                     ),
             )
             .child(
@@ -834,40 +892,60 @@ impl Workspace {
                     .pb(px(32.))
                     .child(page),
             );
-        div()
-            .id("prefs-scrim")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(colors.scrim))
-            .track_focus(&self.prefs_focus)
-            .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+        row().size_full().min_h_0().child(self.prefs_sidebar(searching, cx)).child(main)
+    }
+}
+
+/// The settings window: a frame around the workspace's settings, redrawn
+/// whenever the workspace changes.
+pub struct PreferencesWindow {
+    workspace: Entity<Workspace>,
+}
+
+impl Render for PreferencesWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
+        let here = window.window_handle();
+        let (body, overlays, focus) =
+            self.workspace.update(cx, |s, cx| (s.preferences_view(cx), s.window_overlays(here, cx), s.prefs_focus.clone()));
+        if window.focused(cx).is_none() {
+            focus.focus(window);
+        }
+        let close = |window: &mut Window, cx: &mut App| {
+            let here = window.window_handle();
+            cx.defer(move |cx| {
+                let _ = here.update(cx, |_, window, _| window.remove_window());
+            });
+        };
+        col()
+            .relative()
+            .size_full()
+            .bg(rgb(colors.background))
+            .text_color(rgb(colors.text))
+            .font_family(crate::theme::ui_font())
+            .text_size(px(crate::theme::ui_size()))
+            .track_focus(&focus)
+            .on_action(move |_: &CloseTab, window, cx| close(window, cx))
+            // ⌘ , again: already here.
+            .on_action(|_: &OpenPreferences, _, _| {})
+            .on_key_down(move |e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    s.close_prefs(w, cx);
+                    close(window, cx);
                 }
-            }))
-            // A click outside the dialog closes it.
-            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.close_prefs(w, cx)))
+            })
             .child(
-                row()
-                    .w(px(SIDEBAR + PAGE + 64.))
-                    .max_w(relative(0.94))
-                    .h(px(640.))
-                    .max_h(relative(0.92))
-                    .bg(rgb(colors.background))
-                    .border_1()
-                    .border_color(rgb(colors.border))
-                    .rounded(px(12.))
-                    .shadow_xl()
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.prefs_sidebar(searching, cx))
-                    .child(main),
+                TitleBar::new().bg(rgb(colors.chrome)).border_b_1().border_color(rgb(colors.border)).child(
+                    row()
+                        .w_full()
+                        .justify_center()
+                        .pr(px(80.))
+                        .text_size(px(crate::theme::scaled_ui(13.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Settings"),
+                ),
             )
-            .into_any_element()
+            .child(div().flex_1().min_h_0().child(body))
+            .children(overlays)
     }
 }
