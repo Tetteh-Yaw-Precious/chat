@@ -139,7 +139,7 @@ impl Workspace {
                     .hover(|row| row.bg(rgb(colors.popover_hover)))
                     .child(
                         div()
-                            .font_family(mono())
+                            .mono_font()
                             .text_size(px(crate::theme::mono_size()))
                             .child(format!("/{name}")),
                     )

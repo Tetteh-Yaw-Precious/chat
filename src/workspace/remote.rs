@@ -950,7 +950,9 @@ impl Workspace {
             Button::new("open-remote")
                 .icon(icon(Glyph::Smartphone).text_color(rgb(if lit { colors.blue } else { colors.muted })))
                 .ghost()
-                .small()
+                // The icon is drawn at three quarters of this.
+                .with_size(px(30.))
+                .size(px(34.))
                 .when(!self.remote.open, |b| b.tooltip("Remote devices"))
                 .on_click(cx.listener(|s, _, _, cx| s.toggle_remote(cx))),
         )
@@ -1102,7 +1104,7 @@ impl Workspace {
                 .gap(px(6.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("“{}” wants to pair", request.name)))
                 .child(div().text_size(small).text_color(rgb(colors.muted)).child("Accept only if your phone shows the same code."))
-                .child(div().font_family(mono()).text_size(px(22.)).py(px(6.)).child(code))
+                .child(div().mono_font().text_size(px(22.)).py(px(6.)).child(code))
                 .child(
                     row()
                         .gap(px(8.))

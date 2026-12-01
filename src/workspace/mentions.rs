@@ -477,7 +477,7 @@ impl Workspace {
                         )
                         .flex_1()
                         .min_w_0()
-                        .when(matches!(item.kind, Kind::Symbol(_)), |s| s.font_family(mono()).text_size(px(crate::theme::mono_size()))),
+                        .when(matches!(item.kind, Kind::Symbol(_)), |s| s.mono_font().text_size(px(crate::theme::mono_size()))),
                     )
                     .when_some(if let Kind::Symbol(kind) = item.kind { Some(kind) } else { None }, |s, kind| {
                         s.child(label(colors, kind).text_size(px(crate::theme::scaled_ui(11.))))

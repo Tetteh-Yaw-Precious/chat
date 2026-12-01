@@ -695,7 +695,7 @@ impl Render for TerminalView {
                     .child(
                         canvas(
                             move |bounds, window, cx| {
-                                let font = font(mono());
+                                let font = crate::theme::mono_font();
                                 let width = window
                                     .text_system()
                                     .advance(
@@ -809,7 +809,7 @@ impl Render for TerminalView {
                                         if let Some(chars) = cell.zerowidth() {
                                             text.extend(chars);
                                         }
-                                        let mut font = font(mono());
+                                        let mut font = crate::theme::mono_font();
                                         if cell.flags.contains(Flags::BOLD) {
                                             font.weight = FontWeight::BOLD;
                                         }
@@ -847,7 +847,7 @@ impl Render for TerminalView {
                                             );
                                         let run = TextRun {
                                             len: s.marked.len(),
-                                            font: font(mono()),
+                                            font: crate::theme::mono_font(),
                                             color: rgb(colors.code).into(),
                                             background_color: Some(rgb(colors.selected).into()),
                                             underline: Some(UnderlineStyle {

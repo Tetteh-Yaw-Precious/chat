@@ -10,7 +10,7 @@ pub(super) mod doc;
 pub(super) mod layout;
 
 use super::FileMention;
-use crate::theme::{mono, mono_size, palette};
+use crate::theme::{mono_size, palette};
 use doc::{Content, Doc, EditKind, OBJ};
 use gpui::*;
 use gpui_component::{
@@ -50,7 +50,7 @@ struct LayoutKey {
     font: Font,
     size: Pixels,
     line_height: Pixels,
-    mono: SharedString,
+    mono: Font,
     mono_size: f32,
 }
 
@@ -693,7 +693,7 @@ impl Composer {
         }
         let run = |len: usize, font: Font| TextRun { len, font, color: black(), background_color: None, underline: None, strikethrough: None };
         let text_system = window.text_system().clone();
-        let chip_font = font(key.mono.clone());
+        let chip_font = key.mono.clone();
         let chips = self.doc.chips();
         let l = layout::layout(
             self.doc.text(),
@@ -892,7 +892,7 @@ fn key(revision: u64, width: Pixels, style: &Look) -> LayoutKey {
         font: style.font.clone(),
         size: style.size,
         line_height: style.line_height,
-        mono: mono(),
+        mono: crate::theme::mono_font(),
         mono_size: mono_size(),
     }
 }
@@ -1005,7 +1005,7 @@ impl Element for ComposerElement {
                     match f.chip {
                         Some(index) => {
                             let m = &c.doc.chips()[index];
-                            let label_run = TextRun { len: m.label.len(), font: font(mono()), color: rgb(colors.text).into(), background_color: None, underline: None, strikethrough: None };
+                            let label_run = TextRun { len: m.label.len(), font: crate::theme::mono_font(), color: rgb(colors.text).into(), background_color: None, underline: None, strikethrough: None };
                             let label = window.text_system().shape_line(m.label.clone().into(), px(mono_size()), &[label_run], None);
                             let inset = px(CHIP_MARGIN);
                             let chip = Bounds::from_corners(at + point(inset, px(1.)), point(at.x + f.width - inset, top + l.line_height - px(1.)));

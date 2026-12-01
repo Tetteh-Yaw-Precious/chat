@@ -14,8 +14,8 @@ thread_local! {
     /// The interface and code fonts. Kept here rather than passed around because
     /// views read them deep inside list closures that have no `App` to ask;
     /// everything that draws runs on the one UI thread.
-    static TYPOGRAPHY: RefCell<(SharedString, SharedString, f32, f32)> =
-        RefCell::new((SYSTEM_UI.into(), DEFAULT_MONO.into(), UI_SIZE, MONO_SIZE));
+    static TYPOGRAPHY: RefCell<(SharedString, SharedString, f32, f32, FontWeight)> =
+        RefCell::new((SYSTEM_UI.into(), DEFAULT_MONO.into(), UI_SIZE, MONO_SIZE, FontWeight::NORMAL));
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +165,22 @@ pub fn ui_size() -> f32 {
 pub fn mono_size() -> f32 {
     TYPOGRAPHY.with_borrow(|t| t.3)
 }
+/// The code font's weight.
+pub fn mono_weight() -> FontWeight {
+    TYPOGRAPHY.with_borrow(|t| t.4)
+}
+/// The code font at its chosen weight, for shaping text runs.
+pub fn mono_font() -> Font {
+    Font { weight: mono_weight(), ..font(mono()) }
+}
+
+/// Set an element in the code font, at its chosen weight.
+pub trait MonoText: Styled + Sized {
+    fn mono_font(self) -> Self {
+        self.font_family(mono()).font_weight(mono_weight())
+    }
+}
+impl<T: Styled> MonoText for T {}
 /// Scale a deliberately smaller or larger interface label with the selected base size.
 pub fn scaled_ui(size: f32) -> f32 {
     size * ui_size() / UI_SIZE
@@ -174,10 +190,11 @@ pub fn scaled_mono(size: f32) -> f32 {
     size * mono_size() / MONO_SIZE
 }
 
-/// Switch fonts and their base sizes; `None` means the default. Every window redraws with them.
-pub fn set_fonts(ui: Option<&str>, mono: Option<&str>, ui_size: Option<f32>, mono_size: Option<f32>, cx: &mut App) {
+/// Switch fonts, their base sizes and the code font's weight; `None` means the default. Every window redraws with them.
+pub fn set_fonts(ui: Option<&str>, mono: Option<&str>, ui_size: Option<f32>, mono_size: Option<f32>, mono_weight: Option<u16>, cx: &mut App) {
     let (ui, mono) = (SharedString::from(ui.unwrap_or(SYSTEM_UI).to_string()), SharedString::from(mono.unwrap_or(DEFAULT_MONO).to_string()));
-    TYPOGRAPHY.with_borrow_mut(|t| *t = (ui, mono, ui_size.unwrap_or(UI_SIZE), mono_size.unwrap_or(MONO_SIZE)));
+    let weight = mono_weight.map_or(FontWeight::NORMAL, |w| FontWeight(w as f32));
+    TYPOGRAPHY.with_borrow_mut(|t| *t = (ui, mono, ui_size.unwrap_or(UI_SIZE), mono_size.unwrap_or(MONO_SIZE), weight));
     let t = Theme::global_mut(cx);
     t.font_family = ui_font();
     t.mono_font_family = self::mono();

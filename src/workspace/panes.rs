@@ -239,7 +239,7 @@ pub(super) fn pane_header(colors: Palette, glyph: impl Into<Icon>, path: &str, t
         .gap(px(6.))
         .border_b_1()
         .border_color(rgb(colors.row_border))
-        .font_family(mono())
+        .mono_font()
         .text_size(px(crate::theme::mono_size()))
         .child(icon(glyph).size(px(13.)).flex_shrink_0().text_color(rgb(colors.muted)))
         // A long path gives way: its folders shrink to an ellipsis, while the
@@ -308,7 +308,7 @@ fn diff_body(
     let (unit, levels) = syntax::indent_guides(&lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>());
     let guides = Guides::new(colors, window, unit);
     let width = lines.iter().filter_map(|l| l.new.or(l.old)).max().unwrap_or(1).to_string().len() as f32 * 8. + 20.;
-    let mut rows = col().w_full().pb_4().font_family(mono()).text_size(px(crate::theme::mono_size()));
+    let mut rows = col().w_full().pb_4().mono_font().text_size(px(crate::theme::mono_size()));
     for (n, line) in lines.into_iter().enumerate() {
         if line.kind == LineKind::Hunk {
             if n > 0 {

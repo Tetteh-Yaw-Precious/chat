@@ -180,7 +180,7 @@ impl Workspace {
             .track_scroll(scroll.clone())
             .size_full()
             .py_2()
-            .font_family(mono())
+            .mono_font()
             .text_size(px(crate::theme::mono_size()))
             .into_any_element()
         };

@@ -210,7 +210,13 @@ impl Inline {
                     family: if s.code || s.chip { cx.mono.clone() } else { crate::theme::ui_font() },
                     features: FontFeatures::default(),
                     fallbacks: None,
-                    weight: if s.bold { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
+                    weight: if s.bold {
+                        FontWeight::SEMIBOLD
+                    } else if s.code || s.chip {
+                        crate::theme::mono_weight()
+                    } else {
+                        FontWeight::NORMAL
+                    },
                     style: if s.italic { FontStyle::Italic } else { FontStyle::Normal },
                 },
                 color: rgb(if s.link.is_some() {
@@ -523,6 +529,7 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
                         .border_1()
                         .border_color(rgb(colors.row_border))
                         .font_family(cx.mono.clone())
+                        .font_weight(crate::theme::mono_weight())
                         .text_size(cx.mono_size)
                         .line_height(relative(1.5))
                         .text_color(rgb(colors.code))
