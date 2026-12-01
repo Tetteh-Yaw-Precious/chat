@@ -447,6 +447,11 @@ pub struct Workspace {
     /// While a project is dragged along the rail: which one, and the gap it
     /// would drop into, counted as the index of the project below that gap.
     drop_slot: Option<(usize, usize)>,
+    /// The rail's stale projects, folded into one tile: whether they're shown,
+    /// and whether that's been toggled yet (so a closed fold doesn't animate
+    /// shut when the window first opens).
+    fold_open: bool,
+    fold_toggled: bool,
     /// Where files dragged from Finder over the Files page would land.
     file_drop: Option<FileDrop>,
     /// What the rows under the pointer said on the last drag move, before it's
@@ -682,6 +687,8 @@ impl Workspace {
             mention_dismissed: false,
             sideways: Rc::default(),
             drop_slot: None,
+            fold_open: false,
+            fold_toggled: false,
             file_drop: None,
             file_drop_probe: Rc::default(),
             limits: HashMap::new(),

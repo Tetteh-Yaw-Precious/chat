@@ -447,6 +447,17 @@ impl Workspace {
     pub(super) fn rail(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let mut list = col().items_center().pt_2().gap(px(2.));
+        // Stale projects with nothing to show fold away behind one tile, once
+        // there are more than two of them. The one open never folds.
+        let folds = |i: usize, p: &crate::model::Project| {
+            let last = p.threads.iter().filter_map(|t| t.last_active()).max();
+            p.path.is_some()
+                && self.project != i
+                && last.is_some_and(|at| crate::model::now_ms() - at > STALE_MS)
+                && !p.threads.iter().any(|t| t.unread || matches!(t.state, ThreadState::Running | ThreadState::Waiting))
+        };
+        let folding = self.projects.iter().enumerate().filter(|(i, p)| folds(*i, p)).count() > 2;
+        let mut folded = Vec::new();
         for (i, p) in self.projects.iter().enumerate() {
             let active = self.project == i;
             // Projects untouched for a day fade to grey. One with no times at
@@ -481,123 +492,199 @@ impl Workspace {
                 0 => tip,
                 n => format!("{tip} · {n} unread"),
             };
-            list = list.child(
-                row()
-                    .id(("project", i))
-                    .relative()
-                    .w(px(RAIL))
-                    .h(px(42.))
-                    .justify_center()
-                    .cursor_pointer()
-                    .when(active, |s| {
-                        s.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(11.))
-                                .w(px(3.))
-                                .h(px(20.))
-                                .rounded(px(2.))
-                                .bg(rgb(colors.blue)),
-                        )
-                    })
-                    .child(
+            let item = row()
+                .id(("project", i))
+                .relative()
+                .w(px(RAIL))
+                .h(px(42.))
+                .justify_center()
+                .cursor_pointer()
+                .when(active, |s| {
+                    s.child(
                         div()
-                            .relative()
-                            .group("project")
-                            .size(px(34.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .map(|s| match p.path {
-                                Some(_) => s.child(face(
-                                    &p.name,
-                                    hue,
-                                    34.,
-                                    if active { 0.24 } else { 0.14 },
-                                    (!active).then_some(0.24),
-                                )),
-                                None => s
-                                    .rounded_full()
-                                    .border_2()
-                                    .border_color(if active { Hsla::from(rgb(colors.blue)) } else { transparent_black() })
-                                    .bg(Hsla::from(rgb(hue)).opacity(if active { 0.24 } else { 0.14 }))
-                                    .text_color(rgb(hue))
-                                    .when(!active, |s| s.hover(|s| s.bg(Hsla::from(rgb(hue)).opacity(0.24))))
-                                    .child(icon(Glyph::Message).size(px(15.))),
-                            })
-                            // One mark: finished threads you haven't looked at, counted on
-                            // a pill, orange and breathing while an agent still works there;
-                            // otherwise an orange breathing dot for one at work, or a blue
-                            // one for one waiting on you.
-                            .map(|s| {
-                                let at = |d: Div| d.absolute().top(px(if p.path.is_some() { 0. } else { -3. })).right(px(-4.));
-                                let count = |bg: u32| {
-                                    div()
-                                        .min_w(px(14.))
-                                        .h(px(14.))
-                                        .px(px(3.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .bg(rgb(bg))
-                                        .text_color(rgb(colors.primary_text))
-                                        .text_size(px(crate::theme::scaled_ui(9.)))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(if unread > 9 { "9+".to_string() } else { unread.to_string() })
-                                };
-                                let dot = |bg: u32| div().size(px(10.)).rounded_full().border_2().border_color(rgb(colors.chrome)).bg(rgb(bg));
-                                match (unread > 0, running, review) {
-                                    (true, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, count(colors.orange)))),
-                                    (true, false, _) => s.child(at(count(colors.blue))),
-                                    // A plain dot: the halo needs no ring to stand apart.
-                                    (false, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, div().size(px(8.)).rounded_full().bg(rgb(colors.orange)))).mt(px(1.)).mr(px(1.))),
-                                    (false, false, true) => s.child(at(dot(colors.blue))),
-                                    _ => s,
-                                }
-                            }),
+                            .absolute()
+                            .left_0()
+                            .top(px(11.))
+                            .w(px(3.))
+                            .h(px(20.))
+                            .rounded(px(2.))
+                            .bg(rgb(colors.blue)),
                     )
-                    .map(|s| match dash {
-                        Some(below) => s.child(
-                            div()
-                                .absolute()
-                                .left(px((RAIL - 24.) / 2.))
-                                .when(below, |s| s.bottom(px(-2.5)))
-                                .when(!below, |s| s.top(px(-2.5)))
-                                .w(px(24.))
-                                .h(px(3.))
+                })
+                .child(
+                    div()
+                        .relative()
+                        .group("project")
+                        .size(px(34.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .map(|s| match p.path {
+                            Some(_) => s.child(face(
+                                &p.name,
+                                hue,
+                                34.,
+                                if active { 0.24 } else { 0.14 },
+                                (!active).then_some(0.24),
+                            )),
+                            None => s
                                 .rounded_full()
-                                .bg(rgb(colors.blue)),
-                        ),
-                        None => s,
-                    })
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .on_click(cx.listener(move |s, _, _, cx| s.select_project(i, cx)))
-                    .when(p.path.is_some(), |s| {
-                        let dragged = DraggedProject { index: i, name: p.name.clone(), hue };
-                        s.on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                            s.project_menu(i, e.position, window, cx);
-                        }))
-                        // Drag a project onto another to take its place.
-                        .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
-                        // The gap the cursor is nearest: above this project, or below it.
-                        .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<DraggedProject>, _, cx| {
-                            if !e.bounds.contains(&e.event.position) {
-                                return;
+                                .border_2()
+                                .border_color(if active { Hsla::from(rgb(colors.blue)) } else { transparent_black() })
+                                .bg(Hsla::from(rgb(hue)).opacity(if active { 0.24 } else { 0.14 }))
+                                .text_color(rgb(hue))
+                                .when(!active, |s| s.hover(|s| s.bg(Hsla::from(rgb(hue)).opacity(0.24))))
+                                .child(icon(Glyph::Message).size(px(15.))),
+                        })
+                        // One mark: finished threads you haven't looked at, counted on
+                        // a pill, orange and breathing while an agent still works there;
+                        // otherwise an orange breathing dot for one at work, or a blue
+                        // one for one waiting on you.
+                        .map(|s| {
+                            let at = |d: Div| d.absolute().top(px(if p.path.is_some() { 0. } else { -3. })).right(px(-4.));
+                            let count = |bg: u32| {
+                                div()
+                                    .min_w(px(14.))
+                                    .h(px(14.))
+                                    .px(px(3.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(rgb(bg))
+                                    .text_color(rgb(colors.primary_text))
+                                    .text_size(px(crate::theme::scaled_ui(9.)))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(if unread > 9 { "9+".to_string() } else { unread.to_string() })
+                            };
+                            let dot = |bg: u32| div().size(px(10.)).rounded_full().border_2().border_color(rgb(colors.chrome)).bg(rgb(bg));
+                            match (unread > 0, running, review) {
+                                (true, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, count(colors.orange)))),
+                                (true, false, _) => s.child(at(count(colors.blue))),
+                                // A plain dot: the halo needs no ring to stand apart.
+                                (false, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, div().size(px(8.)).rounded_full().bg(rgb(colors.orange)))).mt(px(1.)).mr(px(1.))),
+                                (false, false, true) => s.child(at(dot(colors.blue))),
+                                _ => s,
                             }
-                            let below = e.event.position.y > e.bounds.center().y;
-                            let slot = Some((e.drag(cx).index, i + below as usize));
-                            if s.drop_slot != slot {
-                                s.drop_slot = slot;
-                                cx.notify();
-                            }
-                        }))
-                    }),
-            );
+                        }),
+                )
+                .map(|s| match dash {
+                    Some(below) => s.child(
+                        div()
+                            .absolute()
+                            .left(px((RAIL - 24.) / 2.))
+                            .when(below, |s| s.bottom(px(-2.5)))
+                            .when(!below, |s| s.top(px(-2.5)))
+                            .w(px(24.))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(rgb(colors.blue)),
+                    ),
+                    None => s,
+                })
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .on_click(cx.listener(move |s, _, _, cx| s.select_project(i, cx)))
+                .when(p.path.is_some(), |s| {
+                    let dragged = DraggedProject { index: i, name: p.name.clone(), hue };
+                    s.on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                        s.project_menu(i, e.position, window, cx);
+                    }))
+                    // Drag a project onto another to take its place.
+                    .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+                    // The gap the cursor is nearest: above this project, or below it.
+                    .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<DraggedProject>, _, cx| {
+                        if !e.bounds.contains(&e.event.position) {
+                            return;
+                        }
+                        let below = e.event.position.y > e.bounds.center().y;
+                        let slot = Some((e.drag(cx).index, i + below as usize));
+                        if s.drop_slot != slot {
+                            s.drop_slot = slot;
+                            cx.notify();
+                        }
+                    }))
+                });
+            if folding && folds(i, p) {
+                folded.push(item);
+                continue;
+            }
+            list = list.child(item);
             // Regular chat is its own thing: a rule sets it apart from projects.
             if p.path.is_none() {
                 list = list.child(div().w(px(24.)).h(px(1.)).my(px(4.)).bg(rgb(colors.border)));
+            }
+        }
+        if !folded.is_empty() {
+            let open = self.fold_open;
+            let count = folded.len();
+            list = list.child(
+                row().w(px(RAIL)).h(px(42.)).justify_center().child(
+                    div()
+                        .id("rail-fold")
+                        .debug_selector(|| "rail-fold".into())
+                        .relative()
+                        .size(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .bg(rgb(if open { colors.selected } else { colors.hover }))
+                        .text_color(rgb(if open { colors.text } else { colors.muted }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(colors.selected)).text_color(rgb(colors.text)))
+                        .child(icon(Glyph::FolderTree).size(px(15.)))
+                        // How many are folded, on a grey pill where a project's
+                        // unread count would sit.
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(-4.))
+                                .right(px(-5.))
+                                .min_w(px(14.))
+                                .h(px(14.))
+                                .px(px(3.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(rgb(colors.muted))
+                                .text_color(rgb(colors.chrome))
+                                .text_size(px(crate::theme::scaled_ui(9.)))
+                                .font_weight(FontWeight::BOLD)
+                                .child(if count > 9 { "9+".to_string() } else { count.to_string() }),
+                        )
+                        .tooltip(move |w, cx| {
+                            let verb = if open { "Hide" } else { "Show" };
+                            Tooltip::new(format!("{verb} {count} inactive projects")).build(w, cx)
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.fold_open = !s.fold_open;
+                            s.fold_toggled = true;
+                            cx.notify();
+                        })),
+                ),
+            );
+            // The folded projects slide down out of the tile, and back up into
+            // it. Never toggled, a closed fold shows nothing rather than
+            // playing its closing.
+            if open || self.fold_toggled {
+                let full = count as f32 * 42. + (count - 1) as f32 * 2.;
+                list = list.child(
+                    col()
+                        .w(px(RAIL))
+                        .items_center()
+                        .gap(px(2.))
+                        .overflow_hidden()
+                        .children(folded)
+                        .with_animation(
+                            ("rail-fold-slide", open as usize),
+                            Animation::new(Duration::from_millis(260)).with_easing(gpui::ease_out_quint()),
+                            move |d, t| {
+                                let t = if open { t } else { 1. - t };
+                                d.h(px(full * t)).opacity(t)
+                            },
+                        ),
+                );
             }
         }
         list = list.child(
