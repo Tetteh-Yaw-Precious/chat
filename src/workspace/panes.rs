@@ -4,7 +4,10 @@ use super::*;
 use crate::icons::Glyph;
 use gpui_component::{ActiveTheme, Icon, IconName, scroll::ScrollableElement};
 
-const LINE: f32 = 20.;
+/// A diff row: 20px, or the editor's line where its size needs more.
+fn line_h() -> f32 {
+    crate::theme::editor_line_height().max(20.)
+}
 /// The file header's Open with button, where its list opens.
 pub(super) const OPEN_WITH: &str = "open-with";
 /// Unchanged lines kept around each change in a diff.
@@ -104,7 +107,7 @@ pub(super) type Select<'a> = (&'a WeakEntity<Workspace>, &'a LineSource, Option<
 /// `+` at its top, which adds them to the chat.
 fn code_row(colors: Palette, select: Option<&Select>, n: usize) -> Div {
     // Full width, so a flashed or selected line is tinted to the pane's edge.
-    let line = row().w_full().h(px(LINE)).group("code-line");
+    let line = row().w_full().h(px(line_h())).group("code-line");
     let Some(select) = select else {
         return line;
     };
@@ -140,8 +143,8 @@ pub(super) fn line_gutter(colors: Palette, select: &Select, n: usize, show: bool
                 div()
                     .flex_1()
                     .w_full()
-                    .when(first, |s| s.mt(px((LINE - 16.) / 2.)).rounded_t(px(8.)))
-                    .when(last, |s| s.mb(px((LINE - 16.) / 2.)).rounded_b(px(8.)))
+                    .when(first, |s| s.mt(px((line_h() - 16.) / 2.)).rounded_t(px(8.)))
+                    .when(last, |s| s.mb(px((line_h() - 16.) / 2.)).rounded_b(px(8.)))
                     .bg(rgb(colors.blue))
                     .when(first, |s| s.child(div().h(px(16.)).flex().items_center().justify_center().child(plus()))),
             )
@@ -308,7 +311,7 @@ fn diff_body(
     let (unit, levels) = syntax::indent_guides(&lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>());
     let guides = Guides::new(colors, window, unit);
     let width = lines.iter().filter_map(|l| l.new.or(l.old)).max().unwrap_or(1).to_string().len() as f32 * 8. + 20.;
-    let mut rows = col().w_full().pb_4().mono_font().text_size(px(crate::theme::mono_size()));
+    let mut rows = col().w_full().pb_4().editor_font();
     for (n, line) in lines.into_iter().enumerate() {
         if line.kind == LineKind::Hunk {
             if n > 0 {
@@ -377,7 +380,7 @@ struct Guides {
 impl Guides {
     /// A code view's guide spacing and colour; each row then sets its own count.
     fn new(colors: Palette, window: &Window, unit: usize) -> Self {
-        Self { count: 0, step: glyph_width(window) * unit as f32, color: rgb(colors.row_border).into() }
+        Self { count: 0, step: editor_glyph_width(window) * unit as f32, color: rgb(colors.row_border).into() }
     }
 
     fn at(self, count: u16) -> Self {
@@ -389,6 +392,10 @@ impl Guides {
 /// The width of one character in the code font.
 pub(super) fn glyph_width(window: &Window) -> Pixels {
     text_width_in(window, "0000000000", crate::theme::mono_size(), mono()) / 10.
+}
+/// The width of one character in the editor's font, which open files and diffs use.
+pub(super) fn editor_glyph_width(window: &Window) -> Pixels {
+    text_width_in(window, "0000000000", crate::theme::editor_size(), crate::theme::editor_family()) / 10.
 }
 
 /// Who to tell when a line's code is clicked or hovered, which pane and row
@@ -690,8 +697,7 @@ impl Workspace {
 
     /// Wrap a code view whose lines are drawn with `code_cell`: sideways scrolling
     /// over it shifts the code and leaves the line numbers where they are.
-    pub(super) fn scroll_sideways(&self, key: SharedString, longest: usize, gutter: f32, window: &Window, view: impl IntoElement, cx: &mut Context<Self>) -> Div {
-        let glyph = glyph_width(window);
+    pub(super) fn scroll_sideways(&self, key: SharedString, longest: usize, gutter: f32, glyph: Pixels, view: impl IntoElement, cx: &mut Context<Self>) -> Div {
         let content = glyph * longest as f32 + px(16.);
         self.sideways.borrow_mut().entry(key.clone()).or_default().content = content;
         let store = self.sideways.clone();
@@ -728,7 +734,7 @@ impl Workspace {
                         }
                         let mut all = s1.borrow_mut();
                         let side = all.entry(k1.clone()).or_default();
-                        let d = e.delta.pixel_delta(px(LINE));
+                        let d = e.delta.pixel_delta(px(line_h()));
                         let sideways = match e.delta {
                             // A wheel turns sideways with shift.
                             ScrollDelta::Lines(_) => {
@@ -834,7 +840,7 @@ impl Workspace {
         let scroll = self.sideways.borrow_mut().entry(key.clone()).or_default().scroll.clone();
         let list = div().id(key.clone()).size_full().overflow_y_scroll().track_scroll(&scroll).child(rows);
         self.code_text.borrow_mut().forget_layout();
-        self.scroll_sideways(key, longest, gutter, window, list, cx)
+        self.scroll_sideways(key, longest, gutter, editor_glyph_width(window), list, cx)
             .vertical_scrollbar(&scroll)
             .on_mouse_move(cx.listener(Self::drag_text))
             .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))

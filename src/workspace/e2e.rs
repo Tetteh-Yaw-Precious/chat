@@ -144,12 +144,13 @@ impl Driver<'_> {
         });
         if let Some(at) = in_editor {
             let at = at.unwrap_or_else(|| panic!("row {row} isn't in view"));
-            let (glyph, line) = self.cx.update(|window, _| (super::panes::glyph_width(window), window.line_height()));
-            return point(at.x + glyph * 0.5, at.y + line / 2.);
+            let (glyph, line) = self.cx.update(|window, _| (super::panes::editor_glyph_width(window), px(crate::theme::editor_line_height())));
+            // Left of the middle: a click dead on it goes to whichever side rounding picks.
+            return point(at.x + glyph * 0.4, at.y + line / 2.);
         }
         let key: &'static str = Box::leak(format!("code:{row}").into_boxed_str());
         let bounds = self.cx.debug_bounds(key).unwrap_or_else(|| panic!("row {row} isn't drawn"));
-        let glyph = self.cx.update(|window, _| super::panes::glyph_width(window));
+        let glyph = self.cx.update(|window, _| super::panes::editor_glyph_width(window));
         point(bounds.left() + glyph * (col as f32 + 0.5), bounds.center().y)
     }
 

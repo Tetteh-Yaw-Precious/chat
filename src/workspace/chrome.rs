@@ -13,6 +13,56 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 
+/// One end of the pill at the foot of the rail (`top` or bottom), lit in blue
+/// when `lit`, with a count in the corner when `count` isn't zero.
+pub(super) fn rail_button(
+    colors: Palette,
+    id: &'static str,
+    glyph: impl Into<Icon>,
+    lit: bool,
+    count: usize,
+    tip: Option<&'static str>,
+    top: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .size(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(top, |s| s.rounded_t_full())
+        .when(!top, |s| s.rounded_b_full())
+        .when(lit, |s| s.bg(rgb(colors.selected)))
+        .text_color(rgb(if lit { colors.blue } else { colors.muted }))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(colors.popover_hover)).text_color(rgb(if lit { colors.blue } else { colors.text })))
+        .child(glyph.into().size(px(15.)))
+        .when(count > 0, |b| {
+            b.child(
+                div()
+                    .absolute()
+                    .top(px(-3.))
+                    .right(px(-3.))
+                    .min_w(px(14.))
+                    .h(px(14.))
+                    .px(px(3.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(colors.chrome))
+                    .bg(rgb(colors.blue))
+                    .text_color(rgb(colors.primary_text))
+                    .text_size(px(8.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(count.to_string()),
+            )
+        })
+        .when_some(tip, |b, tip| b.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx)))
+}
+
 /// Threads with nothing new for this long fade back in the list: three days.
 const STALE_THREAD_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 
@@ -735,22 +785,19 @@ impl Workspace {
                     .child(list),
             )
             .child(
-                col()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(2.))
-                    .pb(px(6.))
-                    .child(self.remote_button(cx))
-                    .child(
-                        Button::new("open-prefs")
-                            .icon(IconName::Settings)
-                            .ghost()
-                            // The icon is drawn at three quarters of this.
-                            .with_size(px(30.))
-                            .size(px(34.))
-                            .tooltip("Settings · ⌘ ,")
-                            .on_click(cx.listener(|s, _, w, cx| s.open_prefs(&OpenPreferences, w, cx))),
-                    ),
+                col().flex_shrink_0().items_center().pb(px(8.)).child(
+                    // Remote devices over Settings, one pill split by a hairline.
+                    col()
+                        .w(px(28.))
+                        .rounded_full()
+                        .bg(rgb(colors.hover))
+                        .child(self.remote_button(cx))
+                        .child(div().mx(px(6.)).h(px(1.)).bg(rgb(colors.border)))
+                        .child(
+                            rail_button(colors, "open-prefs", IconName::Settings, false, 0, Some("Settings · ⌘ ,"), false)
+                                .on_click(cx.listener(|s, _, w, cx| s.open_prefs(&OpenPreferences, w, cx))),
+                        ),
+                ),
             )
             .into_any_element()
     }

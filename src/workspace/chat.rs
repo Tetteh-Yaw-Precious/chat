@@ -299,20 +299,32 @@ pub(super) fn replace_file_mentions(draft: &super::composer::Draft, mode: Mentio
 
 /// A quiet control in the composer's footer: glyph and current value.
 fn option(colors: Palette, id: &'static str, glyph: impl Into<Icon>, text: impl Into<SharedString>, tip: &'static str) -> Stateful<Div> {
+    option_face(colors, id, glyph, text, tip).rounded(px(5.)).hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+}
+
+/// An option's look without its shape or hover, which `option` and `segment` add.
+fn option_face(colors: Palette, id: &'static str, glyph: impl Into<Icon>, text: impl Into<SharedString>, tip: &'static str) -> Stateful<Div> {
     row()
         .id(id)
         .h(px(24.))
         .max_w(px(200.))
         .px(px(7.))
         .gap(px(5.))
-        .rounded(px(5.))
         .text_size(px(crate::theme::scaled_ui(12.)))
         .text_color(rgb(colors.muted))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
         .child(icon(glyph).size(px(13.)))
         .child(div().truncate().child(text.into()))
         .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+}
+
+/// An `option` as one part of a pill of them: the pill draws the fill, and the
+/// outer ends of the first and last are rounded to its shape.
+fn segment(colors: Palette, option: Stateful<Div>, first: bool, last: bool) -> Stateful<Div> {
+    option
+        .when(first, |s| s.rounded_l_full().pl(px(9.)))
+        .when(last, |s| s.rounded_r_full().pr(px(9.)))
+        .hover(|s| s.bg(rgb(colors.popover_hover)).text_color(rgb(colors.text)))
 }
 
 /// A menu of everything a session setting can be, the current value checked.
@@ -1088,10 +1100,12 @@ impl Workspace {
     fn composer_view(&self, colors: Palette, thread: &Thread, window: &Window, cx: &mut Context<Self>) -> Div {
         let empty = self.composer.read(cx).value().trim().is_empty();
         let busy = thread.state.busy();
+        let has_model = thread.settings.iter().any(|s| s.role == Role::Model);
+        let has_effort = thread.settings.iter().any(|s| s.role == Role::Effort);
         // The composer sits low in the window, so its menus open upward.
         let agent = self.popover_trigger(
             "agent",
-            option(colors, "agent-button", self.agent_glyph(thread.agent), self.agent_name(thread).to_string(), "Agent"),
+            segment(colors, option_face(colors, "agent-button", self.agent_glyph(thread.agent), self.agent_name(thread).to_string(), "Agent"), true, !has_model && !has_effort),
             Corner::BottomRight,
             260.,
             None,
@@ -1124,26 +1138,35 @@ impl Workspace {
             cx,
         );
         // Whatever the agent lets a session change shows up here, and applies mid-thread.
-        let setting = |role: Role, anchor: &'static str, button: &'static str, glyph: Icon, corner: Corner, tip: &'static str, describe: bool, cx: &mut Context<Self>| {
-            let setting = thread.settings.iter().find(|s| s.role == role)?;
-            Some(self.popover_trigger(
-                anchor,
-                option(colors, button, glyph, setting.current_name().to_string(), tip),
-                corner,
+        let mode = thread.settings.iter().find(|s| s.role == Role::Mode).map(|setting| {
+            self.popover_trigger(
+                "mode",
+                segment(colors, option_face(colors, "mode-button", Glyph::ShieldCheck, setting.current_name().to_string(), "How much the agent may do before asking"), true, true),
+                Corner::BottomLeft,
                 300.,
                 None,
-                move |s, weak, _| s.setting(role).map(|setting| choices(setting, weak, describe)).unwrap_or_default(),
+                move |s, weak, _| s.setting(Role::Mode).map(|setting| choices(setting, weak, true)).unwrap_or_default(),
                 cx,
-            ))
-        };
-        let mode = setting(Role::Mode, "mode", "mode-button", Glyph::ShieldCheck.into(), Corner::BottomLeft, "How much the agent may do before asking", true, cx);
-        let model = setting(Role::Model, "model", "model-button", Glyph::Sparkle.into(), Corner::BottomRight, "Model", false, cx);
+            )
+        });
+        // Agent, model and effort share one pill, split by hairlines.
+        let model = thread.settings.iter().find(|s| s.role == Role::Model).map(|setting| {
+            self.popover_trigger(
+                "model",
+                segment(colors, option_face(colors, "model-button", Glyph::Sparkle, setting.current_name().to_string(), "Model"), false, !has_effort),
+                Corner::BottomRight,
+                300.,
+                None,
+                move |s, weak, _| s.setting(Role::Model).map(|setting| choices(setting, weak, false)).unwrap_or_default(),
+                cx,
+            )
+        });
         // Effort is a scale, so it gets a slider rather than a list.
         let effort = thread.settings.iter().find(|s| s.role == Role::Effort).map(|setting| {
             self.anchor(
                 "effort",
-                option(colors, "effort-button", Glyph::Gauge, setting.current_name().to_string(), "Reasoning effort")
-                    .when(self.effort_open, |s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                segment(colors, option_face(colors, "effort-button", Glyph::Gauge, setting.current_name().to_string(), "Reasoning effort"), false, true)
+                    .when(self.effort_open, |s| s.bg(rgb(colors.popover_hover)).text_color(rgb(colors.text)))
                     .on_click(cx.listener(|s, _, _, cx| {
                         if s.dismissed.take().is_some_and(|(a, at)| a == "effort" && at.elapsed() < Duration::from_millis(400)) {
                             return;
@@ -1226,14 +1249,22 @@ impl Workspace {
                     .h(px(36.))
                     .px(px(8.))
                     .gap(px(2.))
-                    .children(mode)
+                    .children(mode.map(|m| div().rounded_full().bg(rgb(colors.hover)).child(m)))
                     .when(thread.session.is_some() && !thread.ready, |s| {
                         s.child(row().px(px(7.)).gap(px(6.)).text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.quiet)).child(spinner(colors)).child("Connecting…"))
                     })
                     .child(div().flex_1())
-                    .child(agent)
-                    .children(model)
-                    .children(effort)
+                    .child({
+                        let line = || div().w(px(1.)).h(px(12.)).flex_shrink_0().bg(rgb(colors.border));
+                        row()
+                            .rounded_full()
+                            .bg(rgb(colors.hover))
+                            .child(agent)
+                            .when(has_model, |s| s.child(line()))
+                            .children(model)
+                            .when(has_effort, |s| s.child(line()))
+                            .children(effort)
+                    })
                     .children(stop)
                     .child(send),
             );

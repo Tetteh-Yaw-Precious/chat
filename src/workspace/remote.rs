@@ -129,6 +129,10 @@ impl RemoteState {
             server.send(conn, text);
         }
     }
+    /// How many paired devices are connected, each once however many links it has.
+    pub(super) fn connected_devices(&self) -> usize {
+        self.conns.values().filter(|c| c.authorized).map(|c| &c.device).collect::<HashSet<_>>().len()
+    }
     /// A paired phone is connected.
     pub(super) fn connected(&self) -> bool {
         self.conns.values().any(|c| c.authorized)
@@ -947,13 +951,15 @@ impl Workspace {
         let lit = self.remote.open || self.remote.connected();
         self.anchor(
             ANCHOR,
-            Button::new("open-remote")
-                .icon(icon(Glyph::Smartphone).text_color(rgb(if lit { colors.blue } else { colors.muted })))
-                .ghost()
-                // The icon is drawn at three quarters of this.
-                .with_size(px(30.))
-                .size(px(34.))
-                .when(!self.remote.open, |b| b.tooltip("Remote devices"))
+            super::chrome::rail_button(
+                colors,
+                "open-remote",
+                Glyph::Smartphone,
+                lit,
+                self.remote.connected_devices(),
+                (!self.remote.open).then_some("Remote devices"),
+                true,
+            )
                 .on_click(cx.listener(|s, _, _, cx| s.toggle_remote(cx))),
         )
         .into_any_element()

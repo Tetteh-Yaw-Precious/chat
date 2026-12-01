@@ -16,6 +16,8 @@ thread_local! {
     /// everything that draws runs on the one UI thread.
     static TYPOGRAPHY: RefCell<(SharedString, SharedString, f32, f32, FontWeight)> =
         RefCell::new((SYSTEM_UI.into(), DEFAULT_MONO.into(), UI_SIZE, MONO_SIZE, FontWeight::NORMAL));
+    /// The editor's own font and size, for open files and diffs; unset follows the code font.
+    static EDITOR: RefCell<(Option<SharedString>, Option<f32>)> = const { RefCell::new((None, None)) };
 }
 
 #[derive(Clone, Copy)]
@@ -174,10 +176,27 @@ pub fn mono_font() -> Font {
     Font { weight: mono_weight(), ..font(mono()) }
 }
 
+/// The font open files and diffs are set in: the editor's own, else the code font.
+pub fn editor_family() -> SharedString {
+    EDITOR.with_borrow(|e| e.0.clone()).unwrap_or_else(mono)
+}
+pub fn editor_size() -> f32 {
+    EDITOR.with_borrow(|e| e.1).unwrap_or_else(mono_size)
+}
+/// A line of an open file, growing with the editor's size; never tighter than
+/// the 19px it has at the default.
+pub fn editor_line_height() -> f32 {
+    (editor_size() * 1.6).round().max(19.)
+}
+
 /// Set an element in the code font, at its chosen weight.
 pub trait MonoText: Styled + Sized {
     fn mono_font(self) -> Self {
         self.font_family(mono()).font_weight(mono_weight())
+    }
+    /// The editor's font and size, at the code font's weight.
+    fn editor_font(self) -> Self {
+        self.font_family(editor_family()).font_weight(mono_weight()).text_size(px(editor_size()))
     }
 }
 impl<T: Styled> MonoText for T {}
@@ -201,6 +220,12 @@ pub fn set_fonts(ui: Option<&str>, mono: Option<&str>, ui_size: Option<f32>, mon
     // Component chrome is based on a 15px rem while workspace copy is 13px.
     t.font_size = px(self::ui_size() + 2.);
     t.mono_font_size = px(self::mono_size());
+    cx.refresh_windows();
+}
+
+/// Switch the editor's font and size; `None` follows the code font.
+pub fn set_editor_font(family: Option<&str>, size: Option<f32>, cx: &mut App) {
+    EDITOR.with_borrow_mut(|e| *e = (family.map(|f| SharedString::from(f.to_string())), size));
     cx.refresh_windows();
 }
 

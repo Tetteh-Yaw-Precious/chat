@@ -185,7 +185,7 @@ impl Workspace {
             .into_any_element()
         };
         // The 8px gutter stands for the rows' padding beyond the 16 `scroll_sideways` allows.
-        let body = if count == 0 { body } else { self.scroll_sideways(sideways, longest, 8., window, body, cx).into_any_element() };
+        let body = if count == 0 { body } else { self.scroll_sideways(sideways, longest, 8., super::panes::glyph_width(window), body, cx).into_any_element() };
         col()
             .size_full()
             .child(header)
