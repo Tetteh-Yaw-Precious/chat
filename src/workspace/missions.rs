@@ -283,7 +283,7 @@ impl Workspace {
             Phase::Done { solved: true } => ("Correct", "streak +1".into()),
             Phase::Done { solved: false } => ("Missed", "streak reset".into()),
         };
-        let digit = |text: SharedString| div().font_family(mono()).text_size(px(crate::theme::scaled_ui(18.))).child(text);
+        let digit = |text: SharedString| div().mono_font().text_size(px(crate::theme::scaled_ui(18.))).child(text);
         let cells: Vec<AnyElement> = match m.phase {
             Phase::Offered => (0..n).map(|_| digit("/".into()).text_color(rgb(colors.quiet)).into_any_element()).collect(),
             Phase::Showing { since, .. } => (0..n).map(|i| roll_in(colors, m, i, since)).collect(),
@@ -496,7 +496,7 @@ fn with_alpha(color: u32, a: f32) -> Hsla {
 
 /// A column of glyphs, each a cell high, slid up by `offset` cells.
 fn reel(glyphs: Vec<(String, Hsla)>) -> Div {
-    col().absolute().left_0().right_0().top_0().font_family(mono()).text_size(px(crate::theme::scaled_ui(18.))).children(
+    col().absolute().left_0().right_0().top_0().mono_font().text_size(px(crate::theme::scaled_ui(18.))).children(
         glyphs.into_iter().map(|(g, color)| row().h(px(CELL_H)).flex_shrink_0().justify_center().text_color(color).child(g)),
     )
 }

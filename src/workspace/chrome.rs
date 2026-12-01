@@ -655,7 +655,13 @@ impl Workspace {
                     .pb(px(6.))
                     .child(self.remote_button(cx))
                     .child(
-                        icon_button("open-prefs", IconName::Settings, "Settings · ⌘ ,")
+                        Button::new("open-prefs")
+                            .icon(IconName::Settings)
+                            .ghost()
+                            // The icon is drawn at three quarters of this.
+                            .with_size(px(30.))
+                            .size(px(34.))
+                            .tooltip("Settings · ⌘ ,")
                             .on_click(cx.listener(|s, _, w, cx| s.open_prefs(&OpenPreferences, w, cx))),
                     ),
             )
@@ -854,6 +860,45 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// A tab's name and what tells it apart from others of its kind.
+    pub(super) fn tab_name(&self, kind: &TabKind, cx: &App) -> (String, String) {
+        match kind {
+            TabKind::Chat => ("Chat".to_string(), String::new()),
+            TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) => {
+                let relative = self.current_project().relative(path);
+                // Outside the project (a library's source), from home.
+                let relative = if relative.is_absolute() { crate::model::tilde(&relative) } else { relative.to_string_lossy().into_owned() };
+                let (name, dir) = split_path(&relative);
+                let detail = match kind {
+                    TabKind::GitDiff(_, staged) => {
+                        let section = if *staged { "Staged" } else { "Unstaged" };
+                        if dir.is_empty() { section.to_string() } else { format!("{section} · {dir}") }
+                    }
+                    _ => dir.to_string(),
+                };
+                (name.to_string(), detail)
+            }
+            TabKind::Terminal(cwd) => {
+                // With several folders, which one it's in tells the terminals apart.
+                let many = self.current_project().roots().len() > 1;
+                ("Terminal".to_string(), if many { crate::model::folder_name(cwd) } else { String::new() })
+            }
+            TabKind::ServerLog(name, root) => {
+                let folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                (format!("{name} logs"), folder)
+            }
+            TabKind::GitOutput(root) => {
+                let many = self.current_project().roots().len() > 1;
+                ("Git output".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
+            }
+            TabKind::Browser(id) => self.browser_label(*id, cx),
+            TabKind::Commits(root) => {
+                let many = self.current_project().roots().len() > 1;
+                ("Commits".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
+            }
+        }
+    }
+
     pub(super) fn tabs_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         // The chat stays put at the start; the other tabs scroll behind it.
@@ -874,41 +919,7 @@ impl Workspace {
             let pinned = t.fixed();
             let stale = self.stale(&t.kind).is_some();
             let group = SharedString::from(format!("tab-{}", t.id));
-            let (name, detail) = match &t.kind {
-                TabKind::Chat => ("Chat".to_string(), String::new()),
-                TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) => {
-                    let relative = self.current_project().relative(path);
-                    // Outside the project (a library's source), from home.
-                    let relative = if relative.is_absolute() { crate::model::tilde(&relative) } else { relative.to_string_lossy().into_owned() };
-                    let (name, dir) = split_path(&relative);
-                    let detail = match &t.kind {
-                        TabKind::GitDiff(_, staged) => {
-                            let section = if *staged { "Staged" } else { "Unstaged" };
-                            if dir.is_empty() { section.to_string() } else { format!("{section} · {dir}") }
-                        }
-                        _ => dir.to_string(),
-                    };
-                    (name.to_string(), detail)
-                }
-                TabKind::Terminal(cwd) => {
-                    // With several folders, which one it's in tells the terminals apart.
-                    let many = self.current_project().roots().len() > 1;
-                    ("Terminal".to_string(), if many { crate::model::folder_name(cwd) } else { String::new() })
-                }
-                TabKind::ServerLog(name, root) => {
-                    let folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    (format!("{name} logs"), folder)
-                }
-                TabKind::GitOutput(root) => {
-                    let many = self.current_project().roots().len() > 1;
-                    ("Git output".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
-                }
-                TabKind::Browser(id) => self.browser_label(*id, cx),
-                TabKind::Commits(root) => {
-                    let many = self.current_project().roots().len() > 1;
-                    ("Commits".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
-                }
-            };
+            let (name, detail) = self.tab_name(&t.kind, cx);
             // What the tab holds in full: the label is cut short, the tooltip isn't.
             let tip = {
                 let full = |path: &Path| crate::model::tilde(path);

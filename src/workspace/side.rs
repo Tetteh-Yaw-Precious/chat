@@ -404,7 +404,7 @@ impl Workspace {
                                 .w(px(12.))
                                 .flex_shrink_0()
                                 .text_center()
-                                .font_family(mono())
+                                .mono_font()
                                 .text_size(px(crate::theme::scaled_mono(11.)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(hue))

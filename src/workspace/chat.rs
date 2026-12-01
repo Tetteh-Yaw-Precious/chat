@@ -332,16 +332,18 @@ pub(super) fn choices(setting: &Setting, weak: WeakEntity<Workspace>, describe: 
     entries
 }
 
+/// The chat column, which takes files dropped on it, and its composer, which shows it will.
+const CHAT_DROP: &str = "chat-drop";
+
 impl Workspace {
     /// Dropped or pasted files and folders, as chips at the caret.
-    fn insert_dropped_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn insert_dropped_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let root = self.current_project().path.as_deref();
         let draft = dropped_paths(paths, root);
-        if draft.is_empty() {
-            return;
-        }
         self.composer.update(cx, |input, cx| {
-            input.insert_content(draft, cx);
+            if !draft.is_empty() {
+                input.insert_content(draft, cx);
+            }
             input.focus(window, cx);
         });
     }
@@ -558,7 +560,7 @@ impl Workspace {
         let shown = if dir.is_empty() { name.to_string() } else { format!("{name}  {dir}") };
         let width = (text_width_in(window, &shown, crate::theme::mono_size(), mono()) + px(2.)).min(max);
         let dir = (!dir.is_empty()).then(|| (SharedString::from(dir.to_string()), Hsla::from(rgb(colors.quiet))));
-        line_with_detail(name.to_string(), dir, 18.).w(width).flex_shrink_0().font_family(mono()).text_size(px(crate::theme::mono_size()))
+        line_with_detail(name.to_string(), dir, 18.).w(width).flex_shrink_0().mono_font().text_size(px(crate::theme::mono_size()))
     }
 
     /// One line per tool call: what ran, on what, and how it went. A call that
@@ -657,7 +659,7 @@ impl Workspace {
                 .flex_1()
                 .min_w_0()
                 .text_color(rgb(colors.text))
-                .when(!prose, |s| s.font_family(mono()).text_size(px(crate::theme::mono_size()))),
+                .when(!prose, |s| s.mono_font().text_size(px(crate::theme::mono_size()))),
             )
             // The chevron shows on hover, and stays while the call is open.
             .child(
@@ -695,7 +697,7 @@ impl Workspace {
                         .py_2()
                         .text_size(px(crate::theme::scaled_ui(12.)))
                         .line_height(relative(1.5))
-                        .when(!prose, |s| s.font_family(mono()).text_size(px(crate::theme::mono_size())))
+                        .when(!prose, |s| s.mono_font().text_size(px(crate::theme::mono_size())))
                         .child(tool.title.clone()),
                 )
                 .when(!lines.is_empty(), |s| {
@@ -708,7 +710,7 @@ impl Workspace {
                             .py_2()
                             .border_t_1()
                             .border_color(rgb(colors.row_border))
-                            .font_family(mono())
+                            .mono_font()
                             .text_size(px(crate::theme::mono_size()))
                             .line_height(relative(1.5))
                             .text_color(rgb(colors.muted))
@@ -1205,10 +1207,9 @@ impl Workspace {
             .border_t_1()
             .border_color(rgb(colors.border))
             .bg(rgb(colors.panel))
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgb(colors.blue_tint)).border_color(rgb(colors.blue)))
-            .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
-                s.insert_dropped_paths(paths.paths(), window, cx);
-            }))
+            .debug_selector(|| "composer".into())
+            // Files dragged anywhere over the chat land here; it lights up to say so.
+            .group_drag_over::<ExternalPaths>(CHAT_DROP, move |s| s.bg(rgb(colors.blue_tint)).border_color(rgb(colors.blue)))
             // Ahead of the input's own paste, which only knows text.
             .capture_action(cx.listener(|s, _: &gpui_component::input::Paste, window, cx| {
                 if s.paste_image(window, cx) {
@@ -1467,7 +1468,13 @@ impl Workspace {
                 .into_any_element()
         };
         col()
+            .group(CHAT_DROP)
             .size_full()
+            .debug_selector(|| "chat".into())
+            // Files dropped anywhere on the chat, transcript or composer, go into the message.
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
+                s.insert_dropped_paths(paths.paths(), window, cx);
+            }))
             .child(div().relative().flex_1().min_h_0().child(transcript).children(find_bar).when_some(selection_ends, |s, (start, end)| {
                 // Below the selection's last line; above its first when the end is
                 // scrolled away; in the transcript's corner when both are.

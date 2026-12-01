@@ -573,7 +573,7 @@ impl BrowserView {
                 .border_color(rgb(colors.border))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(colors.hover)))
-                .child(div().when(mono, |d| d.font_family(crate::theme::mono())).text_color(rgb(colors.blue)).child(title))
+                .child(div().when(mono, |d| d.mono_font()).text_color(rgb(colors.blue)).child(title))
                 .child(div().flex_1())
                 .child(label(colors, detail))
         };
@@ -854,8 +854,9 @@ impl Render for BrowserView {
             self.start_view(cx)
         } else {
             match self.viewport.width().filter(|_| self.canvas_platform.is_none()) {
-                // The panel divider on the left is drawn just inside this pane: room for it.
-                None => div().size_full().pl(px(1.)).child(self.webview.clone()).into_any_element(),
+                // The panel dividers either side sit on this pane's edges: room for them,
+                // or the page, drawn over the window, covers them.
+                None => div().size_full().px(px(1.)).child(self.webview.clone()).into_any_element(),
                 // Narrower, centred, edged, as a device would show it.
                 Some(width) => row()
                     .size_full()

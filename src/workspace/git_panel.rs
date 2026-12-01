@@ -650,7 +650,7 @@ impl Workspace {
                             .w(px(12.))
                             .flex_shrink_0()
                             .text_center()
-                            .font_family(mono())
+                            .mono_font()
                             .text_size(px(crate::theme::scaled_mono(11.)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(status_color(colors, file.status)))
@@ -1008,7 +1008,7 @@ impl Workspace {
                                 .w(px(12.))
                                 .flex_shrink_0()
                                 .text_center()
-                                .font_family(mono())
+                                .mono_font()
                                 .text_size(px(crate::theme::scaled_mono(11.)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(hue))
@@ -1146,13 +1146,13 @@ impl Workspace {
                     .pt(px(12.))
                     .pb(px(6.))
                     // Commit messages are set in the code font, as in a terminal.
-                    .font_family(mono())
+                    .mono_font()
                     .text_size(px(crate::theme::mono_size()))
                     .child(
                         Input::new(&self.commit_message)
                             .appearance(false)
                             .p_0()
-                            .font_family(mono())
+                            .mono_font()
                             .text_size(px(crate::theme::mono_size()))
                             .when(height.is_some(), |s| s.h(relative(1.))),
                     ),

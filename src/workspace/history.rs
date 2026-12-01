@@ -191,7 +191,7 @@ fn status_mark(colors: Palette, status: u8) -> Div {
         b'T' => ("T", colors.amber),
         _ => ("M", colors.amber),
     };
-    div().w(px(12.)).flex_shrink_0().font_family(mono()).text_size(px(crate::theme::scaled_ui(11.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(letter)
+    div().w(px(12.)).flex_shrink_0().mono_font().text_size(px(crate::theme::scaled_ui(11.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(letter)
 }
 
 impl Workspace {
@@ -655,7 +655,7 @@ impl Workspace {
                                     .child(s.avatar(&c.author, &c.email, 16., cx))
                                     .child(div().min_w_0().truncate().text_color(rgb(colors.muted)).child(c.author.clone())),
                             )
-                            .child(div().w(px(76.)).flex_shrink_0().px_2().when(dim, |s| s.opacity(0.3)).font_family(mono()).text_size(px(crate::theme::scaled_ui(11.5))).text_color(rgb(colors.muted)).child(short(&c.sha)))
+                            .child(div().w(px(76.)).flex_shrink_0().px_2().when(dim, |s| s.opacity(0.3)).mono_font().text_size(px(crate::theme::scaled_ui(11.5))).text_color(rgb(colors.muted)).child(short(&c.sha)))
                             .child(div().w(px(100.)).flex_shrink_0().px_2().when(dim, |s| s.opacity(0.3)).truncate().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).child(super::panes::ago(now - c.time)))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 let again = s.histories.get(&root).is_some_and(|h| h.selected.as_ref() == Some(&sha));
@@ -684,7 +684,7 @@ impl Workspace {
             .bg(rgb(colors.chrome))
             .border_1()
             .border_color(rgb(colors.border))
-            .font_family(mono())
+            .mono_font()
             .text_size(px(crate::theme::scaled_ui(11.)))
             .text_color(rgb(colors.muted))
             .cursor_pointer()
@@ -741,7 +741,7 @@ impl Workspace {
                             let (root, p) = (root.to_path_buf(), p.clone());
                             div()
                                 .id(SharedString::from(format!("parent-{p}")))
-                                .font_family(mono())
+                                .mono_font()
                                 .text_size(px(crate::theme::scaled_ui(11.5)))
                                 .text_color(rgb(colors.blue))
                                 .cursor_pointer()
@@ -956,7 +956,7 @@ impl Workspace {
             let hash = div()
                 .id("blame-card-sha")
                 .debug_selector(|| "blame-card-sha".into())
-                .font_family(mono())
+                .mono_font()
                 .text_size(px(crate::theme::scaled_ui(12.)))
                 .text_color(rgb(colors.blue))
                 .child(short(&commit.sha))

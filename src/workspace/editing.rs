@@ -370,7 +370,7 @@ impl Workspace {
                     .id("file-editor")
                     .flex_1()
                     .min_h_0()
-                    .font_family(mono())
+                    .mono_font()
                     .text_size(px(crate::theme::mono_size()))
                     .on_hover(cx.listener(move |s, hovered: &bool, _, cx| {
                         if !*hovered {
@@ -551,7 +551,7 @@ impl Workspace {
                 let rows = old_at.get(&at.row).cloned().unwrap_or_default();
                 col()
                     .size_full()
-                    .font_family(mono())
+                    .mono_font()
                     .text_size(px(crate::theme::mono_size()))
                     .children(rows.into_iter().map(|(at_line, hunk)| {
                         let text: SharedString = head.get(at_line).cloned().unwrap_or_default().into();

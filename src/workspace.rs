@@ -14,6 +14,7 @@ mod editing;
 mod effort;
 mod file_kind;
 mod find;
+mod launcher;
 mod chrome;
 mod md;
 mod media;
@@ -48,7 +49,7 @@ use crate::{
     menu::{self as popover, Menu},
     model::{Block, Project, Session, Thread, ThreadState, tilde},
     settings::{ActivityMode, FollowUpMode, SaveMode, Settings, ThreadSort},
-    theme::{Palette, mono, palette},
+    theme::{MonoText, Palette, mono, palette},
 };
 use futures::StreamExt;
 use gpui::{prelude::FluentBuilder, *};
@@ -100,6 +101,11 @@ actions!(
         OpenFound,
         FoundUp,
         FoundDown,
+        OpenLauncher,
+        CloseLauncher,
+        LauncherUp,
+        LauncherDown,
+        LauncherPick,
         Save,
     ]
 );
@@ -290,6 +296,8 @@ pub struct Workspace {
     /// The file picked among those found, and the list's scroll.
     file_find_selected: usize,
     file_find_scroll: ScrollHandle,
+    /// The ⌘ K panel.
+    launcher: launcher::Launcher,
     /// What the last content search found, once it's done.
     thread_hits: Option<search::Results>,
     /// The search under way: for which project and query.
@@ -515,6 +523,7 @@ impl Workspace {
             }
         })
         .detach();
+        let launcher = launcher::Launcher::new(window, cx);
         let history_search = cx.new(|cx| InputState::new(window, cx).placeholder("Find commits"));
         cx.subscribe(&history_search, |s, _, e: &gpui_component::input::InputEvent, cx| match e {
             gpui_component::input::InputEvent::Change => cx.notify(),
@@ -590,6 +599,7 @@ impl Workspace {
             file_find_open: false,
             file_find_selected: 0,
             file_find_scroll: ScrollHandle::new(),
+            launcher,
             thread_hits: None,
             thread_searching: None,
             composer,
@@ -723,6 +733,7 @@ impl Workspace {
             workspace.settings.mono_font.as_deref(),
             workspace.settings.ui_font_size,
             workspace.settings.mono_font_size,
+            workspace.settings.mono_font_weight,
             cx,
         );
         syntax::set_indentation(
@@ -2432,6 +2443,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &OpenFound, _, cx| s.open_found(cx)))
             .on_action(cx.listener(|s, _: &FoundUp, _, cx| s.file_find_step(-1, cx)))
             .on_action(cx.listener(|s, _: &FoundDown, _, cx| s.file_find_step(1, cx)))
+            .on_action(cx.listener(|s, _: &OpenLauncher, window, cx| s.open_launcher(window, cx)))
+            .on_action(cx.listener(|s, _: &CloseLauncher, window, cx| s.close_launcher(window, cx)))
+            .on_action(cx.listener(|s, _: &LauncherUp, _, cx| s.launcher_step(-1, cx)))
+            .on_action(cx.listener(|s, _: &LauncherDown, _, cx| s.launcher_step(1, cx)))
+            .on_action(cx.listener(|s, _: &LauncherPick, window, cx| s.launcher_pick(None, window, cx)))
             .on_mouse_move(cx.listener(|s, _: &MouseMoveEvent, window, _| s.pointer_window = Some(window.window_handle())))
             // Letting go of ⌘ takes the link away from the word under the pointer.
             .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| s.lsp_modifiers(e.modifiers.platform, cx)))
@@ -2573,6 +2589,7 @@ impl Render for Workspace {
                 )
             })
             .when_some(self.new_project_view(cx), |root, view| root.child(view))
+            .when(self.launcher.open, |root| root.child(deferred(self.launcher_view(window, cx)).with_priority(4)))
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
             .when_some(self.toast_view(cx), |root, toast| root.child(toast))
             .children(self.window_overlays(window.window_handle(), cx))

@@ -44,6 +44,19 @@ const SUGGESTED_UI: &[&str] = &["SF Pro", "Inter", "Helvetica Neue", "IBM Plex S
 const SAMPLE: &str = "fn open(&mut self, kind: TabKind) -> usize {\n\t// Focus the tab if it's already open.\n\tself.tabs.iter().position(|t| t.kind == kind).unwrap_or(0)\n}";
 
 /// Tab widths offered; anything 1–8 in the settings file is honoured.
+/// Weights offered for the code font; a family without one draws its nearest.
+const MONO_WEIGHTS: &[(u16, &str)] = &[
+    (100, "Thin"),
+    (200, "Extra Light"),
+    (300, "Light"),
+    (400, "Regular"),
+    (500, "Medium"),
+    (600, "Semibold"),
+    (700, "Bold"),
+    (800, "Extra Bold"),
+    (900, "Black"),
+];
+
 const TAB_WIDTHS: &[usize] = &[2, 4, 8];
 
 /// The choices for how thinking and tool calls show, as the select lists them.
@@ -134,7 +147,7 @@ fn group(colors: Palette, title: &str) -> Div {
     div()
         .pt_6()
         .pb_1()
-        .font_family(mono())
+        .mono_font()
         .text_size(px(crate::theme::mono_size()))
         .text_color(rgb(colors.muted))
         .border_b_1()
@@ -209,8 +222,41 @@ impl Workspace {
             self.settings.mono_font.as_deref(),
             self.settings.ui_font_size,
             self.settings.mono_font_size,
+            self.settings.mono_font_weight,
             cx,
         );
+    }
+
+    fn set_mono_weight(&mut self, weight: u16, cx: &mut Context<Self>) {
+        self.settings.mono_font_weight = (weight != 400).then_some(weight);
+        let _ = self.settings.save();
+        self.apply_typography(cx);
+        cx.notify();
+    }
+
+    fn mono_weight_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let current = self.settings.mono_font_weight.unwrap_or(400);
+        let label = MONO_WEIGHTS.iter().find(|(w, _)| *w == current).map_or("Regular", |(_, n)| *n);
+        self.popover_trigger(
+            "pref-mono-weight",
+            picker(colors, "pref-mono-weight-button", crate::theme::ui_font(), label.into()),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            move |_, weak, _| {
+                MONO_WEIGHTS
+                    .iter()
+                    .map(|&(weight, name)| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(Item::new(name).checked(current == weight).on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.set_mono_weight(weight, cx));
+                        }))
+                    })
+                    .collect()
+            },
+            cx,
+        )
     }
 
     fn font_size(&self, role: FontRole) -> f32 {
@@ -259,7 +305,7 @@ impl Workspace {
                     .rounded(px(5.))
                     .border_1()
                     .border_color(rgb(colors.border))
-                    .font_family(mono())
+                    .mono_font()
                     .text_size(px(crate::theme::scaled_mono(12.)))
                     .child(format!("{size:.0} px")),
             )
@@ -278,6 +324,7 @@ impl Workspace {
         self.settings.mono_font = None;
         self.settings.ui_font_size = None;
         self.settings.mono_font_size = None;
+        self.settings.mono_font_weight = None;
         let _ = self.settings.save();
         self.apply_typography(cx);
         cx.notify();
@@ -562,7 +609,7 @@ impl Workspace {
                     .bg(rgb(colors.background))
                     .border_1()
                     .border_color(rgb(colors.row_border))
-                    .font_family(mono())
+                    .mono_font()
                     .text_size(px(crate::theme::mono_size()))
                     .line_height(relative(1.5))
                     .text_color(rgb(colors.code))
@@ -579,6 +626,7 @@ impl Workspace {
             row(Appearance, "Fonts", "Code font", "Code blocks in replies, open files, diffs and paths.", self.font_picker(FontRole::Mono, cx).into_any_element()),
             row(Appearance, "Fonts", "Interface font size", "The base size for chat text, controls, menus, tabs and panels.", self.font_size_picker(FontRole::Ui, cx).into_any_element()),
             row(Appearance, "Fonts", "Code font size", "The base size for code, paths and chip-style inlays.", self.font_size_picker(FontRole::Mono, cx).into_any_element()),
+            row(Appearance, "Fonts", "Code font weight", "How heavy code, paths and chip-style inlays are drawn. Families without the weight use their nearest one.", self.mono_weight_picker(cx).into_any_element()),
             row(Editor, "Code", "Tab width", "How many columns a tab character spans in open files, diffs and code blocks.", self.tab_width_picker(cx).into_any_element()),
             row(Editor, "Code", "Indent guides", "Faint vertical lines at each indent level in open files and diffs.", self.indent_guides_switch(cx).into_any_element()),
             row(
@@ -652,6 +700,9 @@ impl Workspace {
             .flex_shrink_0()
             .h_full()
             .bg(rgb(colors.chrome))
+            // `overflow_hidden` on the dialog clips to a rectangle, not its
+            // rounded corners, so match them here (dialog radius minus its border).
+            .rounded_l(px(11.))
             .border_r_1()
             .border_color(rgb(colors.border))
             .child(
@@ -714,7 +765,8 @@ impl Workspace {
                 let customised = self.settings.ui_font.is_some()
                     || self.settings.mono_font.is_some()
                     || self.settings.ui_font_size.is_some()
-                    || self.settings.mono_font_size.is_some();
+                    || self.settings.mono_font_size.is_some()
+                    || self.settings.mono_font_weight.is_some();
                 page = page.child(self.font_preview(colors)).child(row().pt_4().child(div().flex_1()).when(customised, |s| {
                     s.child(
                         Button::new("reset-fonts")

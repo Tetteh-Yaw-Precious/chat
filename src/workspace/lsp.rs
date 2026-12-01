@@ -1093,7 +1093,7 @@ impl Workspace {
                                 super::ui::col()
                                     .px_3()
                                     .py_2()
-                                    .font_family(mono())
+                                    .mono_font()
                                     .text_size(px(crate::theme::mono_size()))
                                     .text_color(rgb(colors.code))
                                     .children(lines.into_iter().enumerate().map(|(i, line)| {

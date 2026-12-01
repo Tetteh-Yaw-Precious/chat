@@ -41,6 +41,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-2", ShowChanges, None),
         KeyBinding::new("cmd-3", ShowFiles, None),
         KeyBinding::new("ctrl-`", OpenTerminal, None),
+        KeyBinding::new("cmd-shift-t", OpenTerminal, None),
         KeyBinding::new("cmd-shift-b", OpenBrowser, None),
         KeyBinding::new("enter", Submit, Some("Composer > Input")),
         KeyBinding::new(
@@ -79,6 +80,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("up", FoundUp, Some("FileFind > Input")),
         KeyBinding::new("down", FoundDown, Some("FileFind > Input")),
         KeyBinding::new("escape", CloseFileFind, Some("FileFind > Input")),
+        // The ⌘ K panel: tabs, threads, projects and commands in one list.
+        KeyBinding::new("cmd-k", OpenLauncher, None),
+        KeyBinding::new("enter", LauncherPick, Some("Launcher > Input")),
+        KeyBinding::new("up", LauncherUp, Some("Launcher > Input")),
+        KeyBinding::new("down", LauncherDown, Some("Launcher > Input")),
+        KeyBinding::new("escape", CloseLauncher, Some("Launcher > Input")),
     ]
 }
 
@@ -106,7 +113,7 @@ fn main() {
             Menu {
                 name: "Chat".into(),
                 items: vec![
-                    MenuItem::action("Settings…", OpenPreferences),
+                    MenuItem::action("Preferences…", OpenPreferences),
                     MenuItem::separator(),
                     MenuItem::action("Quit Chat", Quit),
                 ],

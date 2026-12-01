@@ -2103,3 +2103,67 @@ fn serves_a_paired_phone(cx: &mut TestAppContext) {
     assert_eq!(sent(&mut d, 3, "rejected").len(), 1);
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
+
+/// Files dragged from Finder onto the chat, its transcript or its composer,
+/// go into the message as chips.
+#[gpui::test]
+fn drops_files_into_chat(cx: &mut TestAppContext) {
+    use gpui::{ExternalPaths, FileDropEvent};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let composer = d.read(|s| s.composer.clone());
+    let chat = d.cx.debug_bounds("chat").expect("the chat is drawn");
+    let field = d.cx.debug_bounds("composer").expect("the composer is drawn");
+    // The platform's paths can't be made here, so an empty drop stands in:
+    // landing, it puts the caret in the composer.
+    for at in [point(chat.center().x, chat.top() + px(40.)), field.center()] {
+        d.cx.update(|window, _| window.blur());
+        d.settle();
+        d.cx.simulate_event(FileDropEvent::Entered { position: at, paths: ExternalPaths::default() });
+        d.cx.simulate_event(FileDropEvent::Pending { position: at });
+        d.cx.simulate_event(FileDropEvent::Submit { position: at });
+        d.settle();
+        assert!(d.cx.update(|window, cx| composer.read(cx).is_focused(window)), "a drop at {at:?} lands in the composer");
+    }
+    let ws = d.ws.clone();
+    let util = project.join("src/util.rs");
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.insert_dropped_paths(&[util.clone()], window, cx)));
+    d.settle();
+    assert_eq!(d.cx.update(|_, cx| composer.read(cx).chips().len()), 1, "the dropped file is a chip");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// ⌘ K lists the open tabs and the commands; typing narrows them, ↵ runs a
+/// command, picking a tab shows it, and esc puts the panel away.
+#[gpui::test]
+fn launches_from_command_k(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let main = project.join("src/main.rs");
+    let file = main.clone();
+    d.act(move |s, cx| s.open(TabKind::File(file), cx));
+    d.act(|s, cx| s.cycle(-1, cx));
+    assert_eq!(d.active(), TabKind::Chat);
+
+    d.keys("cmd-k");
+    assert!(d.read(|s| s.launcher.open));
+    // The open file comes first with nothing typed: ↵ shows it.
+    d.keys("enter");
+    assert!(d.read(|s| !s.launcher.open));
+    assert_eq!(d.active(), TabKind::File(main));
+
+    // Typing ranks the commands: "oterm" runs Open Terminal.
+    d.keys("cmd-k o t e r m enter");
+    assert!(d.read(|s| !s.launcher.open));
+    assert!(matches!(d.active(), TabKind::Terminal(_)), "{:?}", d.active());
+
+    d.keys("cmd-k");
+    assert!(d.read(|s| s.launcher.open));
+    d.keys("escape");
+    assert!(d.read(|s| !s.launcher.open));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
