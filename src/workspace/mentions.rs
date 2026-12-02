@@ -84,6 +84,75 @@ pub(super) fn quote_mention(text: &str) -> FileMention {
     snippet(&format!("“{label}”"), "quote".into(), format!("\n\n{quoted}\n\n"), Glyph::Message.path())
 }
 
+/// A comment on part of the transcript or on lines of code: what it's about,
+/// what was said, and, for the transcript, where the part is, so it stays
+/// marked after the message goes. It rides in its chip's reference, which the
+/// transcript keeps, so nothing else has to remember it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Comment {
+    /// The quoted text, or the lines' reference (`Sprite.swift:44–47`).
+    pub about: String,
+    pub text: String,
+    /// The quoted span's ends in the thread's transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<(super::select::Point2, super::select::Point2)>,
+}
+
+const COMMENT: &str = "comment:";
+/// The longest quote a comment keeps, for its hover card.
+const ABOUT: usize = 400;
+
+impl Comment {
+    /// As a chip's reference. Escaped so a Markdown link target, which turns
+    /// backslashes, entities and angle brackets into something else, keeps it whole.
+    pub fn reference(&self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_default();
+        let mut out = String::from(COMMENT);
+        for b in json.bytes() {
+            if b.is_ascii_alphanumeric() || b" -_.,:;!?'\"(){}=+*/#@$^~|".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    /// The comment a chip's reference holds, if it's a comment's.
+    pub fn from_reference(reference: &str) -> Option<Self> {
+        let rest = reference.strip_prefix(COMMENT)?.as_bytes();
+        let mut bytes = Vec::with_capacity(rest.len());
+        let mut i = 0;
+        while i < rest.len() {
+            if rest[i] == b'%' && i + 2 < rest.len() {
+                let hex = std::str::from_utf8(&rest[i + 1..i + 3]).ok()?;
+                bytes.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            } else {
+                bytes.push(rest[i]);
+                i += 1;
+            }
+        }
+        serde_json::from_slice(&bytes).ok()
+    }
+}
+
+/// `base` (a quote's or lines' chip) with `text` said about it: drawn the same,
+/// sending what it quotes and then the comment, and keeping the comment.
+pub(super) fn comment_mention(base: FileMention, about: &str, text: &str, span: Option<(super::select::Point2, super::select::Point2)>) -> FileMention {
+    let mut about: String = about.trim().to_string();
+    if about.chars().count() > ABOUT {
+        about = about.chars().take(ABOUT).collect::<String>().trim_end().to_string() + "…";
+    }
+    let text = text.trim();
+    let comment = Comment { about, text: text.to_string(), span };
+    FileMention {
+        sent: format!("{}\n\n{text}\n\n", base.sent.trim_end()),
+        reference: comment.reference(),
+        ..base
+    }
+}
+
 /// Lines of a file, by their 1-based numbers.
 pub(super) fn file_lines_mention(path: &Path, root: Option<&Path>, first: usize, last: usize, text: &str) -> FileMention {
     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();

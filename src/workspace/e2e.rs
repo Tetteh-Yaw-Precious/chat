@@ -1018,11 +1018,22 @@ fn decorates_the_editor(cx: &mut TestAppContext) {
     d.settle();
     let rows = d.read(|s| s.line_selection.as_ref().map(|l| l.rows()));
     assert_eq!(rows, Some(2..=3));
+    // ⌘ L opens a box to comment on them; ↵ puts the comment in the draft.
     d.keys("cmd-l");
+    d.settle();
+    assert!(d.read(|s| s.comment.is_some()), "a comment box opens");
+    assert!(d.cx.debug_bounds("comment-box").is_some(), "and is drawn");
+    d.cx.simulate_input("Name this");
+    d.keys("enter");
+    d.settle();
+    assert!(d.read(|s| s.comment.is_none()), "added, the box goes");
     let composer = d.read(|s| s.composer.clone());
-    let mentions = d.cx.update(|_, cx| composer.read(cx).chips().len());
-    assert_eq!(mentions, 1, "the lines went to the composer");
-    assert_eq!(d.active(), TabKind::Chat);
+    let chips = d.cx.update(|_, cx| composer.read(cx).chips().to_vec());
+    assert_eq!(chips.len(), 1, "the lines went to the composer");
+    assert!(chips[0].sent.trim_end().ends_with("Name this"), "with the comment after them: {:?}", chips[0].sent);
+    let comment = super::mentions::Comment::from_reference(&chips[0].reference).expect("the chip keeps the comment");
+    assert_eq!(comment.text, "Name this");
+    assert!(matches!(d.active(), TabKind::File(_)), "the file stays showing");
 
     // Typing moves the marks along with the text.
     let opened = main_rs.clone();
@@ -1441,6 +1452,94 @@ fn answers_the_agents_questions_from_the_keyboard(cx: &mut TestAppContext) {
 
 /// ⌘ F finds text in the thread showing, even from the composer: matches are
 /// counted, ↵ and ⇧ ↵ step through them (wrapping), and esc puts the bar away.
+/// Text picked in the transcript is commented on in a box where it was
+/// picked: an empty box goes on a click elsewhere, a written one stays, and
+/// ↵ puts the comment in the draft as a chip. The part stays marked, and
+/// still is once the message has gone.
+#[gpui::test]
+fn comments_on_the_transcript(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.start_thread(cx);
+        let thread = s.current_thread_mut().unwrap();
+        thread.blocks.push(Block::User(Message { text: "Make him look".into(), at: None }));
+        thread.blocks.push(Block::Text("Stuart turns to the message on its usual spring.".into()));
+    });
+    d.settle();
+    // Where words are, found with the find bar.
+    let composer = d.read(|s| s.composer.clone());
+    d.cx.update(|window, cx| composer.update(cx, |c, cx| c.focus(window, cx)));
+    let mut at = |d: &mut Driver, word: &str| {
+        d.keys("cmd-f");
+        d.keys("cmd-a backspace");
+        d.keys(&word.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" "));
+        let found = d.read(|s| {
+            let selection = s.selection.borrow();
+            let current = selection.find.as_ref().and_then(|f| f.current).unwrap();
+            let (at, line) = selection.position(current).unwrap();
+            at + point(px(1.), line / 2.)
+        });
+        d.keys("escape");
+        found
+    };
+    let (from, to) = (at(&mut d, "turns"), at(&mut d, "spring"));
+    let pick = |d: &mut Driver| {
+        d.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        d.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        d.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        d.settle();
+        assert!(d.read(|s| s.selection.borrow().text().is_some_and(|t| t.starts_with("turns"))), "text is picked");
+    };
+    let marks = |d: &mut Driver| d.read(|s| s.selection.borrow().quotes.iter().map(|q| q.flag).collect::<Vec<_>>());
+
+    pick(&mut d);
+    d.keys("cmd-l");
+    d.settle();
+    assert!(d.cx.debug_bounds("comment-box").is_some(), "the box opens");
+    assert_eq!(marks(&mut d), [false], "what's commented on stays lit, unflagged, while it's written");
+    // Empty, a click elsewhere lets it go.
+    let elsewhere = d.cx.debug_bounds("chat").unwrap().origin + point(px(30.), px(10.));
+    d.cx.simulate_click(elsewhere, Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.comment.is_none()), "an empty box goes on a click away");
+    assert!(marks(&mut d).is_empty());
+
+    pick(&mut d);
+    d.keys("cmd-l");
+    d.settle();
+    d.cx.simulate_input("Faster");
+    d.cx.simulate_click(elsewhere, Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.comment.is_some()), "a written box stays");
+    // Back in it, ↵ adds it.
+    let field = d.cx.debug_bounds("comment-box").expect("still drawn");
+    d.cx.simulate_click(field.center(), Modifiers::none());
+    d.keys("enter");
+    d.settle();
+    assert!(d.read(|s| s.comment.is_none()), "↵ adds it");
+    let chips = d.cx.update(|_, cx| composer.read(cx).chips().to_vec());
+    assert_eq!(chips.len(), 1);
+    assert!(chips[0].label.contains("turns"), "the chip shows what was picked: {}", chips[0].label);
+    let comment = super::mentions::Comment::from_reference(&chips[0].reference).unwrap();
+    assert_eq!(comment.text, "Faster");
+    assert_eq!(marks(&mut d), [true], "marked, with its flag");
+
+    // Sent: the draft goes, and the message's chip keeps it marked.
+    let shown = d.cx.update(|_, cx| super::chat::replace_file_mentions(&composer.read(cx).content(), super::chat::Mentions::Chips));
+    d.act(move |s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::User(Message { text: shown.clone().into(), at: None }));
+        s.quote_marks.clear();
+        s.composer.update(cx, |c, cx| c.set_content(Default::default(), cx));
+    });
+    d.settle();
+    assert_eq!(marks(&mut d), [true], "still marked once sent");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 #[gpui::test]
 fn finds_text_in_the_thread(cx: &mut TestAppContext) {
     use crate::model::{Block, Message};

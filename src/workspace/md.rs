@@ -76,6 +76,8 @@ struct Inline {
     links: Vec<(Range<usize>, String)>,
     /// Mentions drawn as chips: their range and icon.
     chips: Vec<(Range<usize>, SharedString)>,
+    /// Chips standing for comments, which show what was said when hovered.
+    comments: Vec<(Range<usize>, super::mentions::Comment)>,
     /// Local images, drawn below the text: as written, and where they are.
     images: Vec<(String, std::path::PathBuf)>,
     /// Whether file paths written as plain text become links.
@@ -159,6 +161,9 @@ impl Inline {
                     let shown = name.text.replace(' ', "\u{a0}");
                     self.push(&format!("{}{shown}{}", CHIP_LEAD, CHIP_TRAIL), &chip);
                     self.chips.push((start..self.text.len(), icon.into()));
+                    if let Some(comment) = l.url.split_once('|').and_then(|(_, r)| super::mentions::Comment::from_reference(r)) {
+                        self.comments.push((start..self.text.len(), comment));
+                    }
                 }
                 Node::Link(l) => self.walk(
                     &l.children,
@@ -225,7 +230,8 @@ impl Inline {
                     colors.text
                 })
                 .into(),
-                background_color: (s.code || s.chip).then(|| rgb(colors.hover).into()),
+                // A chip's fill is its pill, drawn by `Chips`; a run's would be square.
+                background_color: s.code.then(|| rgb(colors.hover).into()),
                 underline: s.link.as_ref().map(|_| UnderlineStyle {
                     thickness: px(1.),
                     color: Some(Hsla::from(rgb(colors.blue)).opacity(0.4)),
@@ -245,25 +251,41 @@ impl Inline {
             if chips.is_empty() {
                 return child;
             }
-            Chips { child, layout: layout.clone(), chips: chips.clone(), border: rgb(colors.border).into(), ink: rgb(colors.muted).into() }
+            Chips { child, layout: layout.clone(), chips: chips.clone(), fill: rgb(colors.hover).into(), border: rgb(colors.border).into(), ink: rgb(colors.muted).into() }
                 .into_any_element()
         };
-        if self.links.is_empty() {
+        if self.links.is_empty() && self.comments.is_empty() {
             return cx.selectable(layout.clone(), text, wrap(styled.into_any_element()));
         }
         let (ranges, urls): (Vec<_>, Vec<_>) = self.links.into_iter().unzip();
         let on_link = cx.on_link.clone();
-        let linked = InteractiveText::new(cx.id("text"), styled)
-            .on_click(ranges, move |ix, window, cx| {
-                let Some(url) = urls.get(ix) else { return };
-                match &on_link {
-                    Some(f) => f(url, window, cx),
-                    None if is_web(url) => cx.open_url(url),
-                    None => {}
-                }
-            })
-            .into_any_element();
-        cx.selectable(layout.clone(), text, wrap(linked))
+        let mut linked = InteractiveText::new(cx.id("text"), styled).on_click(ranges, move |ix, window, cx| {
+            let Some(url) = urls.get(ix) else { return };
+            match &on_link {
+                Some(f) => f(url, window, cx),
+                None if is_web(url) => cx.open_url(url),
+                None => {}
+            }
+        });
+        // A comment's chip shows what was said.
+        if !self.comments.is_empty() {
+            let comments = std::rc::Rc::new(std::mem::take(&mut self.comments));
+            linked = linked.tooltip(move |ix, _, cx| {
+                let (_, comment) = comments.iter().find(|(r, _)| r.contains(&ix))?;
+                let comment = comment.clone();
+                Some(cx.new(|_| CommentTip(comment)).into())
+            });
+        }
+        cx.selectable(layout.clone(), text, wrap(linked.into_any_element()))
+    }
+}
+
+/// A comment chip's hover card, as a view for the text's tooltip.
+struct CommentTip(super::mentions::Comment);
+
+impl Render for CommentTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::composer::comment_card(&self.0, crate::theme::palette(cx))
     }
 }
 
@@ -278,6 +300,7 @@ struct Chips {
     child: AnyElement,
     layout: TextLayout,
     chips: Vec<(Range<usize>, SharedString)>,
+    fill: Hsla,
     border: Hsla,
     ink: Hsla,
 }
@@ -305,8 +328,10 @@ impl Element for Chips {
         self.child.prepaint(window, cx);
     }
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
-        self.child.paint(window, cx);
         let line = self.layout.line_height();
+        let scale = window.scale_factor();
+        // Each chip's pill and where its icon goes, laid out before the text is painted.
+        let mut pills = Vec::new();
         for (range, icon) in &self.chips {
             let lead = range.start + CHIP_LEAD.len();
             let (Some(start), Some(end), Some(name)) = (
@@ -316,18 +341,39 @@ impl Element for Chips {
             ) else {
                 continue;
             };
-            // A chip split across lines is left as highlighted text.
+            // A chip split across lines is left as plain text.
             if start.y != end.y {
                 continue;
             }
-            let chip = Bounds::from_corners(point(start.x, start.y + px(1.)), point(end.x, start.y + line - px(1.)));
-            window.paint_quad(quad(chip, px(4.), transparent_black(), px(1.), self.border, BorderStyle::Solid));
-            let room = name.x - start.x;
+            // On whole device pixels, so the edge is as crisp on every side; the
+            // end pulled in a little, so the name's padding matches the icon's.
+            let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+            let chip = Bounds::from_corners(
+                point(snap(start.x), snap(start.y + px(1.))),
+                point(snap(end.x - px(4.)), snap(start.y + line - px(1.))),
+            );
+            pills.push((chip, name.x - start.x, icon.clone()));
+        }
+        // Under the text: the edge as a pill of its own, the fill a pill 1px
+        // inside it. Filled shapes keep an even edge round the ends, where a
+        // 1px border thins out.
+        for (chip, _, _) in &pills {
+            paint_pill(window, *chip, self.fill, self.border);
+        }
+        self.child.paint(window, cx);
+        for (chip, room, icon) in pills {
             let size = px(12.).min(room - px(4.)).max(px(8.));
-            let at = point(start.x + (room - size) / 2., chip.center().y - size / 2.);
-            let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon.clone(), TransformationMatrix::unit(), self.ink, cx);
+            let at = point(chip.left() + (room - size) / 2. + px(2.), chip.center().y - size / 2.);
+            let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon, TransformationMatrix::unit(), self.ink, cx);
         }
     }
+}
+
+/// A pill with a 1px edge, painted as two filled pills.
+pub(super) fn paint_pill(window: &mut Window, bounds: Bounds<Pixels>, fill_color: Hsla, edge: Hsla) {
+    window.paint_quad(fill(bounds, edge).corner_radii(bounds.size.height / 2.));
+    let inner = Bounds::from_corners(bounds.origin + point(px(1.), px(1.)), bounds.bottom_right() - point(px(1.), px(1.)));
+    window.paint_quad(fill(inner, fill_color).corner_radii(inner.size.height / 2.));
 }
 
 /// An image in the transcript, at most a comfortable size; clicking it opens
@@ -771,6 +817,32 @@ mod tests {
         let mut i = Inline::default();
         i.walk(&p.children, &Style::default(), breaks);
         i
+    }
+    /// A comment survives the trip into a sent message and back: written out
+    /// as the transcript keeps it, then read by the chip and by the marks.
+    #[test]
+    fn comments_survive_being_sent() {
+        use super::super::{chat, composer::Draft, mentions};
+        let tricky = "Use `a < b` & \\escape\n“that” [here] > there — 100%\nok";
+        let span = Some((((3, 1), 4), ((3, 2), 9)));
+        let chip = mentions::comment_mention(mentions::quote_mention("the eyes <go> to the message & then"), "the eyes <go> to the message & then", tricky, span);
+        let mut draft = Draft::chip(chip);
+        draft.push_text(" and more");
+        let shown = chat::replace_file_mentions(&draft, chat::Mentions::Chips);
+        let i = flatten(&shown, Breaks::Hard);
+        assert_eq!(i.chips.len(), 1, "still one chip: {shown}");
+        assert_eq!(i.comments.len(), 1);
+        let comment = &i.comments[0].1;
+        assert_eq!(comment.text, tricky.trim());
+        assert_eq!(comment.about, "the eyes <go> to the message & then");
+        assert_eq!(comment.span, span);
+        assert!(i.text.ends_with(" and more"));
+        let marks: Vec<_> = chat::sent_comments(&shown).collect();
+        assert_eq!(marks, [comment.clone()], "the marks read it too");
+        // What the agent gets: the quote, then the comment.
+        let sent = chat::replace_file_mentions(&draft, chat::Mentions::Paths);
+        assert!(sent.contains("> the eyes <go> to the message & then"));
+        assert!(sent.contains(tricky.trim()));
     }
     #[test]
     fn local_images_leave_the_text() {

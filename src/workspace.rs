@@ -405,6 +405,8 @@ pub struct Workspace {
     selection: select::Shared,
     /// Transcript text quoted into a draft, marked until the chip goes or is sent.
     quote_marks: Vec<select::QuoteMark>,
+    /// The comment box open over a selection, until it's added or let go.
+    comment: Option<chat::PendingComment>,
     /// Lines selected in a file or diff pane.
     line_selection: Option<panes::LineSelection>,
     /// Text selected in a file or diff pane, and which pane it is in.
@@ -675,6 +677,7 @@ impl Workspace {
             git_repo: None,
             selection: Rc::default(),
             quote_marks: Vec::new(),
+            comment: None,
             line_selection: None,
             code_text: Rc::default(),
             code_text_source: None,
@@ -2615,6 +2618,19 @@ impl Render for Workspace {
                 )
             })
             .when_some(self.new_project_view(cx), |root, view| root.child(view))
+            // A comment on code shows where it was asked for: by the pointer, or,
+            // asked from a detached window, above the composer.
+            .when_some(self.comment.as_ref().filter(|c| !c.in_transcript()), |root, pending| {
+                let viewport = window.viewport_size();
+                let (corner, at) = match pending.at() {
+                    Some(at) => (Corner::TopLeft, at + point(px(4.), px(12.))),
+                    None => (Corner::BottomLeft, point((viewport.width - px(340.)) / 2., viewport.height - px(130.))),
+                };
+                root.child(
+                    deferred(anchored().anchor(corner).position(at).snap_to_window_with_margin(px(8.)).child(self.comment_box(pending, cx)))
+                        .with_priority(3),
+                )
+            })
             .when(self.launcher.open, |root| root.child(deferred(self.launcher_view(window, cx)).with_priority(4)))
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
             .when_some(self.toast_view(cx), |root, toast| root.child(toast))

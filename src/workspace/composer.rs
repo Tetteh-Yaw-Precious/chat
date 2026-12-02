@@ -32,11 +32,11 @@ use std::{ops::Range, rc::Rc, time::Duration};
 pub(super) type Draft = Content<FileMention>;
 
 /// A chip's box: padding, icon, gap before the name, and room around it.
-const CHIP_PAD_LEFT: f32 = 5.;
+const CHIP_PAD_LEFT: f32 = 8.;
 const CHIP_ICON: f32 = 12.;
 const CHIP_GAP: f32 = 4.;
-const CHIP_PAD_RIGHT: f32 = 6.;
-const CHIP_MARGIN: f32 = 1.;
+const CHIP_PAD_RIGHT: f32 = 10.;
+const CHIP_MARGIN: f32 = 3.;
 const BLINK: Duration = Duration::from_millis(530);
 /// The largest a hovered image's preview is drawn, and its gap above the chip.
 const PREVIEW_MAX: Size<f32> = Size { width: 320., height: 220. };
@@ -661,8 +661,17 @@ impl Composer {
     }
 
     /// The hovered chip's picture, above it with its bottom-left at the chip's top-left.
-    fn preview(&self, window: &mut Window, cx: &mut App) -> Option<impl IntoElement + use<>> {
+    fn preview(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         let (index, chip) = self.hovered?;
+        // A comment's chip shows what was said, above it.
+        if let Some(comment) = super::mentions::Comment::from_reference(&self.doc.chips().get(index)?.reference) {
+            let anchored = anchored()
+                .position(chip.origin - point(px(0.), px(PREVIEW_GAP)))
+                .anchor(Corner::BottomLeft)
+                .snap_to_window_with_margin(px(8.))
+                .child(comment_card(&comment, palette(cx)));
+            return Some(deferred(anchored).with_priority(2).into_any_element());
+        }
         let path = self.doc.chips().get(index)?.image.clone().filter(|p| p.is_file())?;
         // Decoded through the asset cache, which draws the composer again once
         // it's ready; until then there's nothing to show.
@@ -688,7 +697,8 @@ impl Composer {
                     .snap_to_window_with_margin(px(8.))
                     .child(card),
             )
-            .with_priority(2),
+            .with_priority(2)
+            .into_any_element(),
         )
     }
 
@@ -836,7 +846,8 @@ impl Render for Composer {
             .w_full()
             .cursor(CursorStyle::IBeam)
             .text_sm()
-            .line_height(rems(1.25))
+            // Room for the chips' pills, so ones on wrapped lines don't touch.
+            .line_height(rems(1.5))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_word_back))
@@ -1123,11 +1134,17 @@ impl Element for ComposerElement {
                 let _ = line.paint(*at, line_height, window, cx);
             }
             let ink: Hsla = rgb(colors.muted).into();
+            // Pills on whole device pixels, so their edge is as crisp on every side.
+            let scale = window.scale_factor();
+            let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
             for chip in &painted.chips {
+                let b = Bounds::from_corners(
+                    point(snap(chip.bounds.left()), snap(chip.bounds.top())),
+                    point(snap(chip.bounds.right()), snap(chip.bounds.bottom())),
+                );
                 let border: Hsla = if chip.selected { rgb(colors.blue).into() } else { rgb(colors.border).into() };
                 let fill_color: Hsla = if chip.selected { selection } else { rgb(colors.hover).into() };
-                window.paint_quad(quad(chip.bounds, px(4.), fill_color, px(1.), border, BorderStyle::Solid));
-                let b = chip.bounds;
+                super::md::paint_pill(window, b, fill_color, border);
                 let icon_at = point(b.left() + px(CHIP_PAD_LEFT - CHIP_MARGIN), b.center().y - px(CHIP_ICON / 2.));
                 let _ = window.paint_svg(Bounds { origin: icon_at, size: size(px(CHIP_ICON), px(CHIP_ICON)) }, chip.icon.clone(), TransformationMatrix::unit(), ink, cx);
                 let label_at = point(icon_at.x + px(CHIP_ICON + CHIP_GAP), b.top());
@@ -1139,3 +1156,36 @@ impl Element for ComposerElement {
         });
     }
 }
+
+/// A comment as its hover card shows it: what it's about, then what was said.
+pub(super) fn comment_card(comment: &super::mentions::Comment, colors: crate::theme::Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w(px(300.))
+        .px(px(12.))
+        .py(px(10.))
+        .gap(px(6.))
+        .rounded(px(10.))
+        .bg(rgb(colors.popover))
+        .border_1()
+        .border_color(rgb(colors.popover_border))
+        .shadow_lg()
+        .font_family(crate::theme::ui_font())
+        .text_color(rgb(colors.text))
+        .text_size(px(crate::theme::scaled_ui(13.)))
+        .line_height(rems(1.45))
+        // The quote at the text's size, set tighter, at most three lines.
+        .child(
+            div()
+                .pl(px(8.))
+                .border_l_2()
+                .border_color(rgb(colors.rose))
+                .text_color(rgb(colors.muted))
+                .line_height(relative(1.2))
+                .line_clamp(3)
+                .child(comment.about.clone()),
+        )
+        .child(comment.text.clone())
+}
+

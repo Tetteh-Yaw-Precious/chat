@@ -753,11 +753,17 @@ impl BrowserView {
         let _ = self.webview.read(cx).raw().reload();
     }
 
-    /// Show the native view or hide it, when that changes.
+    /// Show the native view or hide it, when that changes. A hidden one is
+    /// also laid out of sight: AppKit still hands file drags to a hidden
+    /// WKWebView under the pointer, which takes them from the chat. Shown
+    /// again, its tab lays it back in place on the next frame.
     pub(super) fn set_shown(&mut self, shown: bool, cx: &mut App) {
         if self.shown != shown {
             self.shown = shown;
             self.webview.update(cx, |w, _| if shown { w.show() } else { w.hide() });
+            if !shown {
+                self.park(cx);
+            }
         }
     }
 

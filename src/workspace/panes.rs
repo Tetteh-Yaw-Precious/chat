@@ -74,6 +74,7 @@ impl LineSource {
 
 /// Whole lines selected in a file or diff pane, by row: a file's line index, or
 /// a diff's row in `diff_lines`.
+#[derive(Clone)]
 pub(super) struct LineSelection {
     pub source: LineSource,
     anchor: usize,
@@ -173,7 +174,7 @@ pub(super) fn line_gutter(colors: Palette, select: &Select, n: usize, show: bool
         .justify_center()
         .cursor_pointer()
         .child(mark)
-        .when(adds, |s| s.tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Add to chat · ⌘ L").build(w, cx)))
+        .when(adds, |s| s.tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Comment").build(w, cx)))
         .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             down.update(cx, |s, cx| s.press_gutter(press_source.clone(), n, e.modifiers.shift, window, cx)).ok();

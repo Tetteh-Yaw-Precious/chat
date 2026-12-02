@@ -52,6 +52,8 @@ pub struct Quote {
     pub tint: Hsla,
     pub badge: Hsla,
     pub glyph: Hsla,
+    /// Whether its end gets a flag: not while it's still being commented on.
+    pub flag: bool,
 }
 
 /// Where a picked search result sits: its block, which of the block's
@@ -177,9 +179,14 @@ impl Selection {
     /// top of the first character and the top of the line after the last, each
     /// only when its segment was drawn.
     pub fn ends(&self) -> (Option<Point<Pixels>>, Option<Point<Pixels>>) {
-        let Some((start, end)) = self.ordered().filter(|(a, b)| a != b) else {
-            return (None, None);
-        };
+        match self.ordered().filter(|(a, b)| a != b) {
+            Some(span) => self.ends_of(span),
+            None => (None, None),
+        }
+    }
+
+    /// Where a span's start and end were drawn, as for `ends`.
+    pub fn ends_of(&self, (start, end): (Point2, Point2)) -> (Option<Point<Pixels>>, Option<Point<Pixels>>) {
         let at = |(key, offset): Point2| {
             let segment = self.segments.get(&key)?;
             Some((segment.layout.position_for_index(offset.min(segment.text.len()))?, segment.layout.line_height()))
@@ -379,7 +386,8 @@ impl Element for Selectable {
             for rect in highlight(&self.layout, bounds, range.clone()) {
                 window.paint_quad(fill(rect, quote.tint).corner_radii(px(2.)));
             }
-            if self.key == quote.end.0
+            if quote.flag
+                && self.key == quote.end.0
                 && let Some(at) = self.layout.position_for_index(range.end)
             {
                 paint_flag(window, cx, at, self.layout.line_height(), &quote);
