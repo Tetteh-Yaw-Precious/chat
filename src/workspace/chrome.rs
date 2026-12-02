@@ -182,7 +182,7 @@ fn initials(name: &str) -> String {
 }
 
 /// How long a project goes without activity before its colour greys out.
-const STALE_MS: i64 = 24 * 60 * 60 * 1000;
+const STALE_MS: i64 = 48 * 60 * 60 * 1000;
 
 /// A project's colour, from its whole path, so no two folders on disk share
 /// one by name alone. FNV-1a, so it doesn't change between Rust releases. Any hue
@@ -518,7 +518,7 @@ impl Workspace {
         let mut folded = Vec::new();
         for (i, p) in self.projects.iter().enumerate() {
             let active = self.project == i;
-            // Projects untouched for a day fade to grey. One with no times at
+            // Projects untouched for two days fade to grey. One with no times at
             // all, like one just added, keeps its colour.
             let last = p.threads.iter().filter_map(|t| t.last_active()).max();
             let stale = last.is_some_and(|at| crate::model::now_ms() - at > STALE_MS);

@@ -38,6 +38,7 @@ mod syntax;
 mod terminal;
 mod toast;
 mod usage;
+mod bubble;
 pub use terminal::init_terminal_keys;
 pub use syntax::editor_theme;
 mod ui;
@@ -328,6 +329,13 @@ pub struct Workspace {
     /// The popover's corner that sits at `popup_position`: menus low in the window open upward.
     popup_corner: Corner,
     popup_anchor: Option<&'static str>,
+    /// When the popover opened, and the point on its trigger its drop grows from.
+    popup_opened: Instant,
+    popup_from: Point<Pixels>,
+    /// Where the open popover settled, for its drop to close from.
+    popup_settled: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// A popover's drop running back into its trigger.
+    popup_closing: Option<bubble::Closing>,
     /// The trigger whose menu a mouse-down just closed, so its click doesn't reopen it.
     dismissed: Option<(&'static str, Instant)>,
     /// Where each popover trigger was last painted.
@@ -633,6 +641,10 @@ impl Workspace {
             popup_position: Point::default(),
             popup_corner: Corner::TopLeft,
             popup_anchor: None,
+            popup_opened: Instant::now(),
+            popup_from: Point::default(),
+            popup_settled: Rc::default(),
+            popup_closing: None,
             dismissed: None,
             anchors: Rc::default(),
             own_repo: None,
@@ -2143,10 +2155,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.popup_window = Some(window.window_handle());
-        let menu = cx.new(|cx| Menu::new(build, search, px(width), window, cx));
+        let menu = cx.new(|cx| Menu::new(build, search, px(width), window, cx).without_chrome());
         menu.update(cx, |m, cx| m.focus(window, cx));
-        cx.subscribe_in(&menu, window, |s, _, _: &DismissEvent, window, cx| {
+        cx.subscribe_in(&menu, window, |s, menu, _: &DismissEvent, window, cx| {
+            // Only the menu still showing runs back into its trigger.
+            let showing = s.popup.as_ref() == Some(menu);
             s.popup = None;
+            if let Some(bounds) = s.popup_settled.take().filter(|_| showing) {
+                s.popup_closing = Some(bubble::Closing {
+                    from: s.popup_from,
+                    bounds,
+                    at: Instant::now(),
+                    look: Self::bubble_look(cx),
+                    window: window.window_handle(),
+                });
+            }
             s.dismissed = s.popup_anchor.take().map(|a| (a, Instant::now()));
             // Back to where the menu was opened from.
             if s.prefs_window == Some(window.window_handle()) {
@@ -2181,8 +2204,27 @@ impl Workspace {
                 Corner::BottomRight => b.top_right() - point(px(0.), px(4.)),
             })
             .unwrap_or(fallback);
+        // The drop grows from the trigger's edge that faces the menu.
+        self.popup_from = self
+            .anchors
+            .borrow()
+            .get(anchor)
+            .filter(|_| painted_here)
+            .map(|b| match corner {
+                Corner::TopLeft | Corner::TopRight => point(b.center().x, b.bottom() - px(4.)),
+                Corner::BottomLeft | Corner::BottomRight => point(b.center().x, b.top() + px(4.)),
+            })
+            .unwrap_or(fallback);
+        self.popup_opened = Instant::now();
+        self.popup_settled.set(None);
+        self.popup_closing = None;
         self.popup = Some(menu);
         cx.notify();
+    }
+
+    fn bubble_look(cx: &App) -> bubble::Look {
+        let colors = palette(cx);
+        bubble::Look { surface: rgb(colors.popover).into(), border: rgb(colors.popover_border).into(), dark: colors.dark }
     }
 }
 
