@@ -1157,6 +1157,15 @@ fn typing_fills_the_composer(cx: &mut TestAppContext) {
     d.keys("cmd-v");
     let value = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
     assert_eq!(value, "hi there");
+
+    // A right-click on the selected text opens the edit menu and keeps the selection.
+    d.keys("cmd-a");
+    let at = d.cx.debug_bounds("composer-text").expect("the composer is drawn").center();
+    d.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    d.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.popup_anchor), Some("composer-menu"));
+    assert!(d.cx.update(|_, cx| ws.read(cx).composer.read(cx).has_selection()), "the selection stays for the menu");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 

@@ -277,6 +277,27 @@ impl Workspace {
             watch.set(folders, repos);
         }
     }
+    /// Read one file's diff straight away from the snapshot already in hand:
+    /// a couple of blob reads, rather than waiting on a whole refresh (status
+    /// of every folder, counts, log, stashes) or one already under way.
+    pub(super) fn load_git_diff(&mut self, path: PathBuf, staged: bool, cx: &mut Context<Self>) {
+        let found = self.git_snapshots.values().filter_map(|s| s.as_ref().ok()).find_map(|s| {
+            let relative = path.strip_prefix(&s.root).ok()?;
+            let entry = s.entries.iter().find(|e| e.path == relative && if staged { e.staged() } else { e.unstaged() })?;
+            Some((s.root.clone(), entry.clone()))
+        });
+        // Not in the last snapshot: the refresh that follows settles it.
+        let Some((root, entry)) = found else { return };
+        cx.spawn(async move |this, cx| {
+            let diff = cx.background_executor().spawn(async move { git::diff(&root, &entry, staged) }).await;
+            let _ = this.update(cx, |s, cx| {
+                // A refresh may have landed a newer reading meanwhile.
+                s.git_diffs.entry((path, staged)).or_insert(diff);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     /// Read every folder of the project again (each shows its branch), and the
     /// diff in the open tab.
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {

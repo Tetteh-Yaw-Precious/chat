@@ -84,6 +84,12 @@ pub(super) struct Composer {
 
 impl EventEmitter<InputEvent> for Composer {}
 
+/// A right-click in the composer, at this point in the window: the
+/// workspace answers with the edit menu.
+pub(super) struct ContextMenu(pub Point<Pixels>);
+
+impl EventEmitter<ContextMenu> for Composer {}
+
 impl Focusable for Composer {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -494,7 +500,7 @@ impl Composer {
         self.select_to(to, cx);
     }
 
-    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.doc.select_all();
         self.moved(cx);
     }
@@ -541,17 +547,17 @@ impl Composer {
         true
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         self.copy_selection(cx);
     }
 
-    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         if self.copy_selection(cx) {
             self.delete_to(self.doc.cursor(), cx);
         }
     }
 
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else { return };
         // Copied from a composer: the chips come back as chips.
         if let Some(clip) = item.entries().first().and_then(|e| match e {
@@ -597,6 +603,26 @@ impl Composer {
         }
         self.goal_x = None;
         self.moved(cx);
+    }
+
+    /// A right-click puts the caret where it lands, unless that's in the
+    /// selection, which the menu then acts on.
+    fn right_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        let at = self.offset_for(e.position);
+        let sel = self.doc.selection();
+        if sel.is_empty() || !(sel.start..=sel.end).contains(&at) {
+            self.doc.select(at, at);
+            self.goal_x = None;
+            self.moved(cx);
+        }
+        cx.stop_propagation();
+        cx.emit(ContextMenu(e.position));
+    }
+
+    /// Whether some text or chips are selected, for the menu to cut or copy.
+    pub(super) fn has_selection(&self) -> bool {
+        !self.doc.selection().is_empty()
     }
 
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -804,6 +830,7 @@ impl Render for Composer {
         let preview = self.preview(window, cx);
         div()
             .id("composer-text")
+            .debug_selector(|| "composer-text".into())
             .key_context("Input")
             .track_focus(&self.focus)
             .w_full()
@@ -849,6 +876,7 @@ impl Render for Composer {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::right_mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
