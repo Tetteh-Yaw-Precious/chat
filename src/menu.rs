@@ -131,6 +131,9 @@ pub struct Menu {
     rows: Rc<std::cell::RefCell<std::collections::HashMap<usize, Bounds<Pixels>>>>,
     /// This menu is another's submenu: its parent decides when it closes.
     nested: bool,
+    /// Draw its own surface, border and shadow; off when something else
+    /// (the opening drop) draws them.
+    chrome: bool,
 }
 impl EventEmitter<DismissEvent> for Menu {}
 impl EventEmitter<Back> for Menu {}
@@ -188,7 +191,13 @@ impl Menu {
             sub_bounds: Rc::default(),
             rows: Rc::default(),
             nested: false,
+            chrome: true,
         }
+    }
+    /// Leave the surface, border and shadow to whatever holds the menu.
+    pub fn without_chrome(mut self) -> Self {
+        self.chrome = false;
+        self
     }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match &self.search {
@@ -547,11 +556,9 @@ impl Render for Menu {
             .w(self.width)
             .flex()
             .flex_col()
-            .bg(rgb(colors.popover))
-            .border_1()
-            .border_color(rgb(colors.popover_border))
-            .rounded(px(10.))
-            .shadow_lg()
+            .when(self.chrome, |s| s.bg(rgb(colors.popover)).border_1().border_color(rgb(colors.popover_border)).rounded(px(10.)).shadow_lg())
+            // The drop draws a 1px border round the menu: keep the contents clear of it.
+            .when(!self.chrome, |s| s.p(px(1.)))
             .text_color(rgb(colors.text))
             .font_family(crate::theme::ui_font())
             .when_some(self.search.clone(), |s, search| {
