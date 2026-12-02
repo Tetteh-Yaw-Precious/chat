@@ -791,6 +791,8 @@ impl Workspace {
         .detach();
         workspace.observe_command_draft(cx);
         workspace.observe_mention_draft(cx);
+        cx.subscribe_in(&workspace.composer, window, |s, _, e: &composer::ContextMenu, window, cx| s.composer_menu(e.0, window, cx))
+            .detach();
         workspace.composer.update(cx, |s, cx| s.focus(window, cx));
         workspace
     }
@@ -1799,6 +1801,12 @@ impl Workspace {
         if let TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) = &kind {
             let path = path.clone();
             self.lsp_open(&path, cx);
+        }
+        // Show a change at once; the refresh below brings everything else up to date.
+        if let TabKind::GitDiff(path, staged) = &kind
+            && !self.git_diffs.contains_key(&(path.clone(), *staged))
+        {
+            self.load_git_diff(path.clone(), *staged, cx);
         }
         self.active = match self.tabs.iter().position(|t| t.kind == kind) {
             Some(i) => i,

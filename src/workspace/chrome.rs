@@ -13,6 +13,9 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 
+/// How tall the fade is where the rail's projects meet the pill below.
+const RAIL_FADE: f32 = 24.;
+
 /// One end of the pill at the foot of the rail (`top` or bottom), lit in blue
 /// when `lit`, with a count in the corner when `count` isn't zero.
 /// Where a rail button sits in its pill, which decides the corners it rounds.
@@ -439,6 +442,29 @@ impl Workspace {
         self.open_popover("code-menu", position, Corner::TopLeft, 200., None, build, window, cx);
     }
 
+    /// The composer's right-click menu: the usual edits on its text.
+    pub(super) fn composer_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let composer = self.composer.clone();
+        let build: crate::menu::Builder = Rc::new(move |cx: &App| {
+            let selected = composer.read(cx).has_selection();
+            let pasteable = cx.read_from_clipboard().is_some_and(|c| c.text().is_some_and(|t| !t.is_empty()));
+            let item = |label: &'static str, keys: &'static str, disabled: bool, f: fn(&mut composer::Composer, &mut Window, &mut Context<composer::Composer>)| {
+                let composer = composer.clone();
+                crate::menu::Entry::Item(
+                    crate::menu::Item::new(label).detail(keys).disabled(disabled).on_click(move |window, cx| composer.update(cx, |c, cx| f(c, window, cx))),
+                )
+            };
+            vec![
+                item("Cut", "⌘X", !selected, |c, w, cx| c.cut(&gpui_component::input::Cut, w, cx)),
+                item("Copy", "⌘C", !selected, |c, w, cx| c.copy(&gpui_component::input::Copy, w, cx)),
+                item("Paste", "⌘V", !pasteable, |c, w, cx| c.paste(&gpui_component::input::Paste, w, cx)),
+                crate::menu::Entry::Separator,
+                item("Select All", "⌘A", false, |c, w, cx| c.select_all(&gpui_component::input::SelectAll, w, cx)),
+            ]
+        });
+        self.open_popover("composer-menu", position, Corner::TopLeft, 180., None, build, window, cx);
+    }
+
     /// Copy a link to `path` on its remote, saying how it went by the pointer.
     fn copy_link(&mut self, path: &Path, lines: Option<(usize, usize)>, permalink: bool, point: Point<Pixels>, cx: &mut Context<Self>) {
         match crate::git::remote_link(path, lines, permalink) {
@@ -777,20 +803,34 @@ impl Workspace {
             .border_color(rgb(colors.border))
             .child(
                 div()
-                    .id("rail-list")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    // Dropped anywhere on the rail, even between two projects:
-                    // it lands in the gap the dash showed.
-                    .on_drop(cx.listener(|s, d: &DraggedProject, _, cx| {
-                        if let Some((_, slot)) = s.drop_slot.take() {
-                            // Taking the project out shifts the gaps below it up by one.
-                            s.move_project(d.index, if slot > d.index { slot - 1 } else { slot }, cx);
-                        }
-                        cx.notify();
-                    }))
-                    .child(list),
+                    .child(
+                        div()
+                            .id("rail-list")
+                            .size_full()
+                            .overflow_y_scroll()
+                            // Dropped anywhere on the rail, even between two projects:
+                            // it lands in the gap the dash showed.
+                            .on_drop(cx.listener(|s, d: &DraggedProject, _, cx| {
+                                if let Some((_, slot)) = s.drop_slot.take() {
+                                    // Taking the project out shifts the gaps below it up by one.
+                                    s.move_project(d.index, if slot > d.index { slot - 1 } else { slot }, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(list.pb(px(RAIL_FADE))),
+                    )
+                    // The list fades into the rail's foot rather than being
+                    // cut off by the pill below it.
+                    .child(
+                        div().absolute().left_0().right_0().bottom_0().h(px(RAIL_FADE)).bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgba(colors.chrome << 8), 0.),
+                            linear_color_stop(rgb(colors.chrome), 1.),
+                        )),
+                    ),
             )
             .child(
                 col().flex_shrink_0().items_center().pb(px(8.)).child(

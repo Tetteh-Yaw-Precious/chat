@@ -25,12 +25,15 @@ fn change_mark(colors: Palette, status: u8) -> (char, u32) {
 }
 
 /// Which change a folder shows when it holds several: conflicts first, then
-/// edits, then new files.
+/// edits, deletions, renames, and new files. Every kind ranks apart, so a
+/// folder holding several doesn't flip between them with the map's order.
 fn weight(status: u8) -> u8 {
     match status {
-        b'U' => 3,
+        b'U' => 5,
+        b'D' => 3,
+        b'R' | b'C' => 2,
         b'?' | b'A' => 1,
-        _ => 2,
+        _ => 4,
     }
 }
 
@@ -329,7 +332,7 @@ impl Workspace {
         }
         // A folder shows the weightiest change anywhere beneath it.
         let inside = |folder: &Path| {
-            changed.iter().filter(|(p, _)| p.starts_with(folder) && p.as_path() != folder).map(|(_, s)| *s).max_by_key(|s| weight(*s))
+            changed.iter().filter(|(p, _)| p.starts_with(folder) && p.as_path() != folder).map(|(_, s)| *s).max_by_key(|s| (weight(*s), *s))
         };
         let mut rows = Vec::new();
         if let [root] = roots.as_slice() {

@@ -6,6 +6,7 @@ use futures::channel::mpsc;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -13,25 +14,58 @@ use std::{
 struct Repo {
     root: PathBuf,
     git_dir: PathBuf,
-    ignore: Gitignore,
+    /// `info/exclude` and the user's global excludes file.
+    exclude: Gitignore,
+    /// Each folder's own `.gitignore`, read when an event first lands under it.
+    /// Nested ones matter: an app's `node_modules/`, a dev server's generated
+    /// types, or Xcode's `*.xcuserstate` (rewritten on every click) would
+    /// otherwise refresh the whole Changes page over and over.
+    nested: HashMap<PathBuf, Gitignore>,
 }
 impl Repo {
     fn new(root: &Path, git_dir: &Path) -> Self {
         let (root, git_dir) = (real(root), real(git_dir));
-        let mut repo = Self { ignore: Gitignore::empty(), root, git_dir };
+        let mut repo = Self { exclude: Gitignore::empty(), nested: HashMap::new(), root, git_dir };
         repo.reload();
         repo
     }
-    /// The top-level `.gitignore` and `info/exclude`. Nested and global ignore
-    /// files aren't read: what they hide only costs a refresh that finds nothing.
     fn reload(&mut self) {
         let mut builder = GitignoreBuilder::new(&self.root);
-        builder.add(self.root.join(".gitignore"));
         builder.add(self.git_dir.join("info/exclude"));
-        self.ignore = builder.build().unwrap_or_else(|_| Gitignore::empty());
+        if let Some(global) = ignore::gitignore::gitconfig_excludes_path() {
+            builder.add(global);
+        }
+        self.exclude = builder.build().unwrap_or_else(|_| Gitignore::empty());
+    }
+    /// The `.gitignore` in `dir`, if any.
+    fn folder(&mut self, dir: &Path) -> &Gitignore {
+        self.nested.entry(dir.to_path_buf()).or_insert_with(|| {
+            let file = dir.join(".gitignore");
+            if !file.is_file() {
+                return Gitignore::empty();
+            }
+            let mut builder = GitignoreBuilder::new(dir);
+            builder.add(file);
+            builder.build().unwrap_or_else(|_| Gitignore::empty())
+        })
+    }
+    /// Whether git ignores `path`: the nearest `.gitignore` with a say wins,
+    /// then the repository's and user's excludes.
+    fn ignored(&mut self, path: &Path) -> bool {
+        let dir = path.is_dir();
+        let root = self.root.clone();
+        let folders: Vec<PathBuf> = path.ancestors().skip(1).take_while(|a| a.starts_with(&root)).map(Path::to_path_buf).collect();
+        for folder in folders {
+            match self.folder(&folder).matched_path_or_any_parents(path, dir) {
+                ignore::Match::Ignore(_) => return true,
+                ignore::Match::Whitelist(_) => return false,
+                ignore::Match::None => {}
+            }
+        }
+        self.exclude.matched_path_or_any_parents(path, dir).is_ignore()
     }
 }
-/// FSEvents reports resolved paths (`/private/var`, not `/var`).
+
 fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -55,12 +89,12 @@ fn relevant(repos: &mut [Repo], path: &Path) -> bool {
         return false;
     };
     if path.file_name().is_some_and(|n| n == ".gitignore") {
-        if path.parent() == Some(repo.root.as_path()) {
-            repo.reload();
+        if let Some(dir) = path.parent() {
+            repo.nested.remove(dir);
         }
         return true;
     }
-    !repo.ignore.matched_path_or_any_parents(path, path.is_dir()).is_ignore()
+    !repo.ignored(path)
 }
 
 pub struct Watcher {
@@ -130,6 +164,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("chat-watch-{}", std::process::id()));
         std::fs::create_dir_all(root.join(".git/info")).unwrap();
         std::fs::write(root.join(".gitignore"), "target/\n*.log\n").unwrap();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("app/.gitignore"), ".react-router\n*.xcuserstate\n!keep.log\n").unwrap();
         let mut repos = vec![Repo::new(&root, &root.join(".git"))];
         let root = real(&root);
         let at = |p: &str| root.join(p);
@@ -142,6 +178,10 @@ mod tests {
         assert!(!relevant(&mut repos, &at(".git/objects/ab/cdef")));
         assert!(!relevant(&mut repos, &at("target/debug/chat")));
         assert!(!relevant(&mut repos, &at("build.log")));
+        assert!(!relevant(&mut repos, &at("app/.react-router/types/x.ts")));
+        assert!(!relevant(&mut repos, &at("app/Deep/UserInterfaceState.xcuserstate")));
+        assert!(relevant(&mut repos, &at("app/keep.log")), "a nested negation re-includes");
+        assert!(relevant(&mut repos, &at("app/src/main.ts")));
         assert!(!relevant(&mut repos, Path::new("/elsewhere/file")));
         let _ = std::fs::remove_dir_all(&root);
     }
