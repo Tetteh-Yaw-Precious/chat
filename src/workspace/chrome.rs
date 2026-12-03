@@ -62,8 +62,6 @@ pub(super) fn rail_button(
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .border_2()
-                    .border_color(rgb(colors.chrome))
                     .bg(rgb(colors.blue))
                     .text_color(rgb(colors.primary_text))
                     .text_size(px(8.))
@@ -641,7 +639,7 @@ impl Workspace {
                                     .font_weight(FontWeight::BOLD)
                                     .child(if unread > 9 { "9+".to_string() } else { unread.to_string() })
                             };
-                            let dot = |bg: u32| div().size(px(10.)).rounded_full().border_2().border_color(rgb(colors.chrome)).bg(rgb(bg));
+                            let dot = |bg: u32| div().size(px(8.)).rounded_full().bg(rgb(bg)).mt(px(1.)).mr(px(1.));
                             match (unread > 0, running, review) {
                                 (true, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, count(colors.orange)))),
                                 (true, false, _) => s.child(at(count(colors.blue))),

@@ -56,6 +56,9 @@ fn bar_button(colors: Palette, id: &'static str, glyph: Option<IconName>, text: 
 }
 
 /// What an operation is called when it fails, in a toast and the output tab.
+/// The anchor the branch switcher opens at.
+const BRANCH_SWITCHER: &str = "git-branch-switcher";
+
 fn operation_name(operation: &Operation) -> &'static str {
     match operation {
         Operation::Stage(_) => "Stage",
@@ -69,6 +72,8 @@ fn operation_name(operation: &Operation) -> &'static str {
         Operation::StashPop(_) => "Stash pop",
         Operation::StashApply(_) => "Stash apply",
         Operation::StashDrop(_) => "Stash drop",
+        Operation::Switch(_) | Operation::SwitchRemote(_) => "Switch branch",
+        Operation::CreateBranch(_) => "Create branch",
     }
 }
 
@@ -389,6 +394,7 @@ impl Workspace {
             Operation::Push => GitRunning::Push,
             Operation::UndoCommit => GitRunning::Undo,
             Operation::Stash { .. } | Operation::StashPop(_) | Operation::StashApply(_) | Operation::StashDrop(_) => GitRunning::Stash,
+            Operation::Switch(_) | Operation::SwitchRemote(_) | Operation::CreateBranch(_) => GitRunning::Branch,
             _ => GitRunning::Other,
         });
         self.stash_drop_armed = None;
@@ -766,6 +772,100 @@ impl Workspace {
             vec![crate::menu::Entry::Item(item)]
         });
         self.diff_menu_with(path, position, Some(extra), window, cx);
+    }
+
+    /// The branch checked out, which opens a list to switch to another: a
+    /// local one, a remote one (checked out as a new local branch tracking
+    /// it), or a new one named from the search text.
+    fn branch_switcher(&self, colors: Palette, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Div {
+        let enabled = !self.git_busy;
+        let switching = self.git_running == Some(GitRunning::Branch);
+        let trigger = div()
+            .id(BRANCH_SWITCHER)
+            .debug_selector(|| BRANCH_SWITCHER.into())
+            .min_w_0()
+            .flex_shrink()
+            .rounded(px(4.))
+            .child(
+                branch_chip(colors, if switching { "Switching…".to_string() } else { snapshot.branch.clone() })
+                    .flex_shrink()
+                    .child(icon(IconName::ChevronDown).size(px(11.)).flex_shrink_0()),
+            )
+            .when(!self.popover_open(BRANCH_SWITCHER), |s| {
+                s.tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Switch branch").build(window, cx))
+            })
+            .map(|s| if enabled { s.cursor_pointer().hover(|s| s.opacity(0.8)) } else { s.opacity(0.5) });
+        if !enabled {
+            return div().min_w_0().child(trigger);
+        }
+        let root = snapshot.root.clone();
+        self.popover_trigger(BRANCH_SWITCHER, trigger, Corner::BottomLeft, 300., Some("Switch to or create a branch…"), move |s, weak, _| {
+            use crate::menu::{Entry, Item};
+            let Some(snapshot) = s.git_snapshot().filter(|snap| snap.root == root) else { return vec![] };
+            let act = |operation: Operation| {
+                let weak = weak.clone();
+                move |_: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |s, cx| s.git_operation(operation.clone(), cx));
+                }
+            };
+            // A branch checked out in another worktree can't be checked out here too.
+            let elsewhere: HashSet<String> = snapshot
+                .worktrees
+                .iter()
+                .filter(|w| w.path != snapshot.root)
+                .filter_map(|w| w.branch.clone())
+                .collect();
+            let local = snapshot.local_branches.clone();
+            let create = {
+                let (weak, local) = (weak.clone(), local.clone());
+                Entry::Query(Rc::new(move |typed: &str| {
+                    let name = typed.trim().to_string();
+                    let item = Item::new(format!("Create branch \"{name}\"")).icon(IconName::Plus);
+                    Some(if local.contains(&name) {
+                        item.description("A branch with this name already exists").disabled(true)
+                    } else if !git::valid_branch_name(&name) {
+                        item.description("Not a valid branch name").disabled(true)
+                    } else {
+                        let weak = weak.clone();
+                        item.description("From the current commit, keeping your changes").on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.git_operation(Operation::CreateBranch(name.clone()), cx));
+                        })
+                    })
+                }))
+            };
+            let mut out = vec![create];
+            if !local.is_empty() {
+                out.push(Entry::Label("Local".into()));
+                for b in &local {
+                    let current = *b == snapshot.branch;
+                    let mut item = Item::new(b.clone()).icon(Glyph::Branch).checked(current);
+                    if elsewhere.contains(b) {
+                        item = item.detail("other worktree").disabled(true);
+                    } else if !current {
+                        item = item.on_click(act(Operation::Switch(b.clone())));
+                    }
+                    out.push(Entry::Item(item));
+                }
+            }
+            // Remote branches with a local one of the same name are reached through it.
+            let remote: Vec<&String> = snapshot
+                .remote_branches
+                .iter()
+                .filter(|r| r.split_once('/').is_none_or(|(_, name)| !local.iter().any(|l| l == name)))
+                .collect();
+            if !remote.is_empty() {
+                out.push(Entry::Label("Remote".into()));
+                for r in remote {
+                    out.push(Entry::Item(
+                        Item::new(r.clone())
+                            .icon(Glyph::Branch)
+                            
+                            .on_click(act(Operation::SwitchRemote(r.clone()))),
+                    ));
+                }
+            }
+            out
+        }, cx)
     }
 
     /// Puts changes aside: all of them, untracked files included, or only what is staged.
@@ -1300,7 +1400,7 @@ impl Workspace {
                 .bg(rgb(colors.panel))
                 .child(
                     Button::new("show-history")
-                        .icon(Glyph::Graph)
+                        .icon(icon(Glyph::Graph).text_color(rgb(colors.muted)))
                         .ghost()
                         .small()
                         .tooltip("Commit graph")
@@ -1363,7 +1463,7 @@ impl Workspace {
             .gap_2()
             .border_t_1()
             .border_color(rgb(colors.row_border))
-            .child(branch_chip(colors, snapshot.branch.clone()))
+            .child(self.branch_switcher(colors, snapshot, cx))
             .child(div().flex_1())
             .when(!visible.is_empty(), |s| {
                 s.child(label(colors, format!("{} change{}", visible.len(), if visible.len() == 1 { "" } else { "s" })))

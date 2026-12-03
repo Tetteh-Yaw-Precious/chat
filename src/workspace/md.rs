@@ -196,6 +196,45 @@ impl Inline {
             }
         }
     }
+    /// A line break before the `chip`th chip, everything after it moved along.
+    fn break_before_chip(&mut self, chip: usize) {
+        let Some(at) = self.chips.get(chip).map(|(r, _)| r.start) else { return };
+        // Already at a line's start: nothing to do.
+        if at == 0 || self.text[..at].ends_with('\n') {
+            return;
+        }
+        // The space before the chip would only trail the line.
+        let cut = if self.text[..at].ends_with(' ') { at - 1 } else { at };
+        self.text.replace_range(cut..at, "\n");
+        let shift = 1 - (at - cut) as isize;
+        let moved = |i: usize| if i >= at { (i as isize + shift) as usize } else { i };
+        let mut runs = Vec::new();
+        let mut end = 0;
+        for (len, style) in self.runs.drain(..) {
+            let (start, stop) = (end, end + len);
+            end = stop;
+            if stop <= cut || start >= at {
+                runs.push((len, style));
+                // With no space to drop, the break goes between two runs.
+                if stop == cut && cut == at {
+                    runs.push((1, Style::default()));
+                }
+            } else {
+                // The run holding the dropped space ends at the break.
+                if cut > start {
+                    runs.push((cut - start, style.clone()));
+                }
+                runs.push((1, Style::default()));
+                if stop > at {
+                    runs.push((stop - at, style));
+                }
+            }
+        }
+        self.runs = runs;
+        for r in self.links.iter_mut().map(|(r, _)| r).chain(self.chips.iter_mut().map(|(r, _)| r)).chain(self.comments.iter_mut().map(|(r, _)| r)) {
+            *r = moved(r.start)..moved(r.end);
+        }
+    }
     fn element(mut self, cx: &Ctx) -> AnyElement {
         let images = std::mem::take(&mut self.images);
         if images.is_empty() {
@@ -206,6 +245,14 @@ impl Inline {
     }
     fn text_element(mut self, cx: &Ctx) -> AnyElement {
         let colors = cx.colors;
+        // Chips that wouldn't fit at the end of their line last time start the next.
+        let key = chip_key(&cx.id.to_string(), &self.text);
+        if !self.chips.is_empty() {
+            let breaks = CHIP_BREAKS.with_borrow(|b| b.get(&key).map(|(_, chips)| chips.clone()).unwrap_or_default());
+            for &chip in breaks.iter().rev() {
+                self.break_before_chip(chip);
+            }
+        }
         let runs = self
             .runs
             .iter()
@@ -251,7 +298,7 @@ impl Inline {
             if chips.is_empty() {
                 return child;
             }
-            Chips { child, layout: layout.clone(), chips: chips.clone(), fill: rgb(colors.hover).into(), border: rgb(colors.border).into(), ink: rgb(colors.muted).into() }
+            Chips { child, key, layout: layout.clone(), chips: chips.clone(), fill: rgb(colors.hover).into(), border: rgb(colors.border).into(), ink: rgb(colors.muted).into() }
                 .into_any_element()
         };
         if self.links.is_empty() && self.comments.is_empty() {
@@ -298,6 +345,8 @@ const CHIP_TRAIL: &str = "\u{a0}\u{a0}";
 /// file's icon in the space left before the name, as in the composer.
 struct Chips {
     child: AnyElement,
+    /// The text's key in `CHIP_BREAKS`.
+    key: u64,
     layout: TextLayout,
     chips: Vec<(Range<usize>, SharedString)>,
     fill: Hsla,
@@ -327,7 +376,8 @@ impl Element for Chips {
     fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
         self.child.prepaint(window, cx);
     }
-    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+        self.keep_chips_whole(bounds.size.width, window);
         let line = self.layout.line_height();
         let scale = window.scale_factor();
         // Each chip's pill and where its icon goes, laid out before the text is painted.
@@ -367,6 +417,51 @@ impl Element for Chips {
             let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon, TransformationMatrix::unit(), self.ink, cx);
         }
     }
+}
+
+impl Chips {
+    /// GPUI may break a line at any space or mark, a chip's no-break spaces
+    /// included, and a chip split across lines can't be a pill. So one that
+    /// splits starts the next line instead: noted here, it's broken before on
+    /// the next frame. At a new width the notes go, and are found again.
+    fn keep_chips_whole(&self, width: Pixels, window: &mut Window) {
+        let split: Vec<usize> = (0..self.chips.len())
+            .filter(|&i| {
+                let r = &self.chips[i].0;
+                matches!((self.layout.position_for_index(r.start), self.layout.position_for_index(r.end)), (Some(a), Some(b)) if a.y != b.y)
+            })
+            .collect();
+        let again = CHIP_BREAKS.with_borrow_mut(|all| {
+            let (seen, breaks) = all.entry(self.key).or_insert((width, Vec::new()));
+            if *seen != width {
+                *seen = width;
+                // Laid out with the old width's breaks: start over without them.
+                return !std::mem::take(breaks).is_empty();
+            }
+            let new: Vec<usize> = split.into_iter().filter(|i| !breaks.contains(i)).collect();
+            breaks.extend(&new);
+            breaks.sort();
+            !new.is_empty()
+        });
+        if again {
+            window.on_next_frame(|window, _| window.refresh());
+        }
+    }
+}
+
+thread_local! {
+    /// Per chip-bearing text: the width it was last laid out at, and which
+    /// chips start a line there.
+    static CHIP_BREAKS: std::cell::RefCell<std::collections::HashMap<u64, (Pixels, Vec<usize>)>> = Default::default();
+}
+
+/// The block's text, and where it is, so the same words elsewhere at another
+/// width keep their own breaks.
+fn chip_key(place: &str, text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (place, text).hash(&mut h);
+    h.finish()
 }
 
 /// A pill with a 1px edge, painted as two filled pills.
@@ -858,6 +953,25 @@ mod tests {
         assert!(i.runs.iter().any(|(len, s)| s.code && *len == "cargo test".len()));
         assert_eq!(i.links, vec![(22..30, "https://x.dev".to_string())]);
     }
+    #[test]
+    fn a_chip_can_be_moved_to_the_next_line() {
+        let mut i = flatten("see [my file.rs](<chip:x|@a.rs>) and [b.rs](<chip:x|@b.rs>) now", Breaks::Hard);
+        let before = i.text[i.chips[1].0.clone()].to_string();
+        i.break_before_chip(1);
+        assert_eq!(i.text[i.chips[1].0.clone()], before, "the chip moves whole");
+        assert!(i.text[..i.chips[1].0.start].ends_with("and\n"), "the space before it becomes the break: {:?}", i.text);
+        assert_eq!(i.runs.iter().map(|(l, _)| l).sum::<usize>(), i.text.len(), "runs still cover the text");
+        let style = |at: usize| {
+            let mut end = 0;
+            i.runs.iter().find(|(l, _)| { end += l; end > at }).map(|(_, s)| s.chip).unwrap()
+        };
+        assert!(style(i.chips[1].0.start) && !style(i.chips[1].0.start - 1), "the chip keeps its style, the break doesn't take it");
+        // At a line's start already: left alone.
+        let text = i.text.clone();
+        i.break_before_chip(1);
+        assert_eq!(i.text, text);
+    }
+
     #[test]
     fn chip_links_become_chips() {
         let i = flatten("see [my file.rs](<chip:app-icons/file-code.svg|@src/my file.rs>) now", Breaks::Hard);

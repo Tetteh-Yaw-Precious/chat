@@ -805,6 +805,28 @@ impl Render for TerminalView {
                                         {
                                             continue;
                                         }
+                                        // Block elements are drawn, not typeset: fonts
+                                        // often lack them, and glyphs leave seams between
+                                        // rows that break QR codes and bar art.
+                                        if let Some((rects, alpha)) = block_element(cell.c) {
+                                            let cell_w = s.cell_width;
+                                            let mut color = rgb(fg);
+                                            color.a *= alpha;
+                                            for (x0, y0, x1, y1) in rects {
+                                                let left = (f32::from(origin.x) + x0 * cell_w).round();
+                                                let right = (f32::from(origin.x) + x1 * cell_w).round();
+                                                let top = (f32::from(origin.y) + y0 * HEIGHT).round();
+                                                let bottom = (f32::from(origin.y) + y1 * HEIGHT).round();
+                                                window.paint_quad(fill(
+                                                    Bounds::new(
+                                                        point(px(left), px(top)),
+                                                        size(px(right - left), px(bottom - top)),
+                                                    ),
+                                                    color,
+                                                ));
+                                            }
+                                            continue;
+                                        }
                                         let mut text = cell.c.to_string();
                                         if let Some(chars) = cell.zerowidth() {
                                             text.extend(chars);
@@ -875,6 +897,47 @@ impl Render for TerminalView {
     }
 }
 
+/// The rectangles (fractions of the cell: left, top, right, bottom) and
+/// opacity that make up a Unicode block element (U+2580–U+259F).
+fn block_element(c: char) -> Option<(Vec<(f32, f32, f32, f32)>, f32)> {
+    const UL: (f32, f32, f32, f32) = (0., 0., 0.5, 0.5);
+    const UR: (f32, f32, f32, f32) = (0.5, 0., 1., 0.5);
+    const LL: (f32, f32, f32, f32) = (0., 0.5, 0.5, 1.);
+    const LR: (f32, f32, f32, f32) = (0.5, 0.5, 1., 1.);
+    const FULL: (f32, f32, f32, f32) = (0., 0., 1., 1.);
+    let code = c as u32;
+    let rects = match c {
+        '▀' => vec![(0., 0., 1., 0.5)],
+        '\u{2581}'..='\u{2587}' => {
+            let n = (code - 0x2580) as f32 / 8.;
+            vec![(0., 1. - n, 1., 1.)]
+        }
+        '█' => vec![FULL],
+        '\u{2589}'..='\u{258F}' => {
+            let n = (0x2590 - code) as f32 / 8.;
+            vec![(0., 0., n, 1.)]
+        }
+        '▐' => vec![(0.5, 0., 1., 1.)],
+        '░' => return Some((vec![FULL], 0.25)),
+        '▒' => return Some((vec![FULL], 0.5)),
+        '▓' => return Some((vec![FULL], 0.75)),
+        '▔' => vec![(0., 0., 1., 0.125)],
+        '▕' => vec![(0.875, 0., 1., 1.)],
+        '▖' => vec![LL],
+        '▗' => vec![LR],
+        '▘' => vec![UL],
+        '▙' => vec![UL, LL, LR],
+        '▚' => vec![UL, LR],
+        '▛' => vec![UL, UR, LL],
+        '▜' => vec![UL, UR, LR],
+        '▝' => vec![UR],
+        '▞' => vec![UR, LL],
+        '▟' => vec![UR, LL, LR],
+        _ => return None,
+    };
+    Some((rects, 1.))
+}
+
 /// A URL without the punctuation that usually ends the sentence around it,
 /// nor a closing bracket it doesn't open.
 fn trim_url(text: &str) -> &str {
@@ -894,6 +957,16 @@ fn trim_url(text: &str) -> &str {
 mod tests {
     use super::*;
     use alacritty_terminal::{event::VoidListener, vte::ansi::Processor};
+
+    #[::core::prelude::v1::test]
+    fn block_elements_are_drawn_as_rectangles() {
+        assert_eq!(block_element('▀'), Some((vec![(0., 0., 1., 0.5)], 1.)));
+        assert_eq!(block_element('▄'), Some((vec![(0., 0.5, 1., 1.)], 1.)));
+        assert_eq!(block_element('▌'), Some((vec![(0., 0., 0.5, 1.)], 1.)));
+        assert_eq!(block_element('▏'), Some((vec![(0., 0., 0.125, 1.)], 1.)));
+        assert_eq!(block_element('▁'), Some((vec![(0., 0.875, 1., 1.)], 1.)));
+        assert_eq!(block_element('a'), None);
+    }
 
     #[::core::prelude::v1::test]
     fn the_thumb_shows_how_much_history_is_on_screen() {

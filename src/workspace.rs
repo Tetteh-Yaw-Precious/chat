@@ -518,6 +518,7 @@ enum GitRunning {
     Push,
     Undo,
     Stash,
+    Branch,
     Other,
 }
 
@@ -2372,6 +2373,8 @@ impl Render for Workspace {
         if let Some(TabKind::File(path)) = self.tabs.get(self.active).map(|t| t.kind.clone()) {
             self.ensure_editor(&path, window, cx);
         }
+        // AppKit can strand the keys on the bare window after a page lets them go.
+        browser::reclaim_keys(window);
         // With nothing focused, keys would stop at the window root; the workspace takes them instead.
         if window.focused(cx).is_none() {
             self.focus.focus(window);
@@ -2523,6 +2526,8 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(|s, _: &MouseMoveEvent, window, _| s.pointer_window = Some(window.window_handle())))
             // Letting go of ⌘ takes the link away from the word under the pointer.
             .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| s.lsp_modifiers(e.modifiers.platform, cx)))
+            // A click is the natural way to get the keys back, so it always does.
+            .capture_any_mouse_down(|_, window, _| browser::reclaim_keys(window))
             // Escape interrupts the agent, as the transcript says it will.
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
                 let key = e.keystroke.key.as_str();

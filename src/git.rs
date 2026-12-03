@@ -87,6 +87,10 @@ pub struct Snapshot {
     pub worktrees: Vec<Worktree>,
     /// Changes put aside with `git stash`, newest first.
     pub stashes: Vec<Stash>,
+    /// Local branches, most recently committed to first.
+    pub local_branches: Vec<String>,
+    /// Remote-tracking branches (`origin/main`), by name.
+    pub remote_branches: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stash {
@@ -224,6 +228,13 @@ pub enum Operation {
     StashApply(usize),
     /// Throw a stash away.
     StashDrop(usize),
+    /// Check out a local branch; uncommitted changes come along when they can.
+    Switch(String),
+    /// Check out a remote-tracking branch (`origin/feat`) as a new local
+    /// branch that tracks it.
+    SwitchRemote(String),
+    /// Start a new branch at `HEAD` and check it out.
+    CreateBranch(String),
 }
 
 fn command(root: &Path) -> Command {
@@ -392,7 +403,39 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let last_commit = last_commit.map(|c| LastCommit { files: commit_files(&root), ..c });
     let worktrees = run(&root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
     let stashes = run(&root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"]).map(|out| parse_stashes(&out)).unwrap_or_default();
-    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, last_commit, worktrees, stashes })
+    let (local_branches, remote_branches) = branch_lists(&root);
+    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, last_commit, worktrees, stashes, local_branches, remote_branches })
+}
+/// Local branches, most recently committed to first, then remote-tracking ones by name.
+fn branch_lists(root: &Path) -> (Vec<String>, Vec<String>) {
+    let refs = |args: &[&str], prefix: &str| -> Vec<String> {
+        run(root, args)
+            .map(|out| {
+                String::from_utf8_lossy(&out)
+                    .lines()
+                    .filter(|r| !r.ends_with("/HEAD"))
+                    .filter_map(|r| r.strip_prefix(prefix))
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (
+        refs(&["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads"], "refs/heads/"),
+        refs(&["for-each-ref", "--format=%(refname)", "refs/remotes"], "refs/remotes/"),
+    )
+}
+/// Whether `name` would make a valid new branch name, by `git check-ref-format`'s rules.
+pub fn valid_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "@"
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
+        && name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 /// `--numstat -z` records: counts and a path, or counts, nothing, and two paths for a rename.
 fn parse_numstat(bytes: &[u8]) -> Vec<(PathBuf, Option<(u32, u32)>)> {
@@ -1003,6 +1046,20 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
             amended?;
         }
         Operation::Discard { entries, staged } => discard(root, &entries, staged)?,
+        // `--end-of-options`, so a name can't be read as a flag.
+        Operation::Switch(branch) => {
+            run(root, &["switch", "-q", "--end-of-options", &branch])?;
+        }
+        Operation::SwitchRemote(remote) => {
+            run(root, &["switch", "-q", "--track", "--end-of-options", &remote])?;
+        }
+        Operation::CreateBranch(name) => {
+            let name = name.trim();
+            if !valid_branch_name(name) {
+                return Err(format!("\"{name}\" isn't a valid branch name."));
+            }
+            run(root, &["switch", "-q", "-c", name])?;
+        }
         Operation::UndoCommit => {
             if run(root, &["rev-parse", "--verify", "-q", "HEAD~1"]).is_ok() {
                 run(root, &["reset", "--soft", "-q", "HEAD~1"])?;
@@ -1221,6 +1278,36 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn branch_names() {
+        for ok in ["main", "feat/x", "fix-1.2", "a@b"] {
+            assert!(valid_branch_name(ok), "{ok}");
+        }
+        for bad in ["", "@", "-x", "a b", "a..b", "a~1", "a:b", "x.lock", "a/.b", "a//b", "a/", "/a", "a.", "a@{1}"] {
+            assert!(!valid_branch_name(bad), "{bad}");
+        }
+    }
+    #[test]
+    fn switches_and_creates_branches() {
+        let r = Repo::new();
+        r.write("a", "one\n");
+        r.stage("a");
+        r.commit();
+        let first = snapshot(&r.0).unwrap().branch;
+        operate(&r.0, Operation::CreateBranch("feat/new".into())).unwrap();
+        let snap = snapshot(&r.0).unwrap();
+        assert_eq!(snap.branch, "feat/new");
+        assert!(snap.local_branches.contains(&first) && snap.local_branches.contains(&"feat/new".to_string()));
+        assert!(operate(&r.0, Operation::CreateBranch("feat/new".into())).is_err(), "already exists");
+        assert!(operate(&r.0, Operation::CreateBranch("bad name".into())).is_err());
+        // Uncommitted changes come along.
+        r.write("a", "two\n");
+        operate(&r.0, Operation::Switch(first.clone())).unwrap();
+        let snap = snapshot(&r.0).unwrap();
+        assert_eq!(snap.branch, first);
+        assert_eq!(snap.entries.len(), 1);
+        assert!(operate(&r.0, Operation::Switch("--orphan".into())).is_err(), "a name is never a flag");
     }
     #[test]
     fn reads_history_with_refs_and_a_commits_files() {

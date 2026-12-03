@@ -221,8 +221,6 @@ impl Workspace {
                 .right(px(3.))
                 .size(px(6.))
                 .rounded_full()
-                .border_1()
-                .border_color(rgb(colors.chrome))
                 .bg(rgb(if due { colors.red } else { colors.orange }));
             if due {
                 dot.with_animation("mission-due", Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.35, 1.)), |d, t| d.opacity(t))

@@ -895,6 +895,48 @@ pub(super) fn crop(a: &Annotation) -> Rect {
 /// Picture the page as WebKit draws it, or part of it, `width` points wide if
 /// given (the screen's resolution otherwise); `done` gets TIFF bytes, or
 /// nothing if WebKit couldn't.
+/// Give the keys back to GPUI's view when AppKit has left them nowhere useful.
+/// A WKWebView that's hidden, parked or closed while it has the keys hands
+/// them to the bare window (GPUI's view doesn't accept first responder, so
+/// AppKit won't pick it), and every keystroke is dropped: the composer shows
+/// its caret but takes nothing. A page that's showing keeps its keys.
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)] // objc's macros test cfgs of their own.
+pub(super) fn reclaim_keys(window: &Window) {
+    use objc::runtime::{BOOL, NO, Object};
+    use objc::{msg_send, sel, sel_impl};
+    use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    let view = handle.ns_view.as_ptr() as *mut Object;
+    // SAFETY: GPUI's own view and its window, used on the main thread, where
+    // GPUI draws; `isKindOfClass:` guards the NSView-only messages.
+    unsafe {
+        let ns_window: *mut Object = msg_send![view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        let responder: *mut Object = msg_send![ns_window, firstResponder];
+        if responder == view {
+            return;
+        }
+        let stranded = responder.is_null() || responder == ns_window || {
+            let is_view: BOOL = msg_send![responder, isKindOfClass: objc::class!(NSView)];
+            is_view != NO && {
+                let hidden: BOOL = msg_send![responder, isHiddenOrHasHiddenAncestor];
+                let home: *mut Object = msg_send![responder, window];
+                hidden != NO || home != ns_window
+            }
+        };
+        if stranded {
+            let _: BOOL = msg_send![ns_window, makeFirstResponder: view];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn reclaim_keys(_: &Window) {}
+
 fn snapshot(webview: &wry::WebView, rect: Option<Rect>, width: Option<f64>, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
     use objc2_app_kit::NSImage;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
