@@ -340,7 +340,7 @@ impl Workspace {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(colors.hover)))
             .child(icon(Glyph::Zap).size(px(14.)).text_color(rgb(tint)))
-            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Language servers").build(w, cx));
+            .when(!self.popover_open(SERVERS), |s| s.tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Language servers").build(w, cx)));
         Some(self.popover_trigger(SERVERS, trigger, Corner::BottomLeft, 260., None, servers_menu, cx).into_any_element())
     }
 }

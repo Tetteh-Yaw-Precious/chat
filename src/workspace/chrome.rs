@@ -874,7 +874,7 @@ impl Workspace {
             .text_color(rgb(colors.muted))
             .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
             .child(icon(IconName::SortDescending))
-            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx));
+            .when(!self.popover_open("thread-sort"), |s| s.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx)));
         self.popover_trigger("thread-sort", trigger, Corner::TopLeft, 180., None, |s, weak, _| {
             let item = |label: &'static str, sort: ThreadSort| {
                 let weak = weak.clone();

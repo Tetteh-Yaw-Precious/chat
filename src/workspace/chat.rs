@@ -299,11 +299,12 @@ pub(super) fn replace_file_mentions(draft: &super::composer::Draft, mode: Mentio
 
 /// A quiet control in the composer's footer: glyph and current value.
 fn option(colors: Palette, id: &'static str, glyph: impl Into<Icon>, text: impl Into<SharedString>, tip: &'static str) -> Stateful<Div> {
-    option_face(colors, id, glyph, text, tip).rounded(px(5.)).hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+    option_face(colors, id, glyph, text, tip, false).rounded(px(5.)).hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
 }
 
 /// An option's look without its shape or hover, which `option` and `segment` add.
-fn option_face(colors: Palette, id: &'static str, glyph: impl Into<Icon>, text: impl Into<SharedString>, tip: &'static str) -> Stateful<Div> {
+/// While its menu is `open` it has no tooltip, which would sit over the menu.
+fn option_face(colors: Palette, id: &'static str, glyph: impl Into<Icon>, text: impl Into<SharedString>, tip: &'static str, open: bool) -> Stateful<Div> {
     row()
         .id(id)
         .h(px(24.))
@@ -315,7 +316,7 @@ fn option_face(colors: Palette, id: &'static str, glyph: impl Into<Icon>, text: 
         .cursor_pointer()
         .child(icon(glyph).size(px(13.)))
         .child(div().truncate().child(text.into()))
-        .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+        .when(!open, |s| s.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx)))
 }
 
 /// An `option` as one part of a pill of them: the pill draws the fill, and the
@@ -1272,7 +1273,7 @@ impl Workspace {
         // The composer sits low in the window, so its menus open upward.
         let agent = self.popover_trigger(
             "agent",
-            segment(colors, option_face(colors, "agent-button", self.agent_glyph(thread.agent), self.agent_name(thread).to_string(), "Agent"), true, !has_model && !has_effort),
+            segment(colors, option_face(colors, "agent-button", self.agent_glyph(thread.agent), self.agent_name(thread).to_string(), "Agent", self.popover_open("agent")), true, !has_model && !has_effort),
             Corner::BottomRight,
             260.,
             None,
@@ -1308,7 +1309,7 @@ impl Workspace {
         let mode = thread.settings.iter().find(|s| s.role == Role::Mode).map(|setting| {
             self.popover_trigger(
                 "mode",
-                segment(colors, option_face(colors, "mode-button", Glyph::ShieldCheck, setting.current_name().to_string(), "How much the agent may do before asking"), true, true),
+                segment(colors, option_face(colors, "mode-button", Glyph::ShieldCheck, setting.current_name().to_string(), "How much the agent may do before asking", self.popover_open("mode")), true, true),
                 Corner::BottomLeft,
                 300.,
                 None,
@@ -1320,7 +1321,7 @@ impl Workspace {
         let model = thread.settings.iter().find(|s| s.role == Role::Model).map(|setting| {
             self.popover_trigger(
                 "model",
-                segment(colors, option_face(colors, "model-button", Glyph::Sparkle, setting.current_name().to_string(), "Model"), false, !has_effort),
+                segment(colors, option_face(colors, "model-button", Glyph::Sparkle, setting.current_name().to_string(), "Model", self.popover_open("model")), false, !has_effort),
                 Corner::BottomRight,
                 300.,
                 None,
@@ -1332,7 +1333,7 @@ impl Workspace {
         let effort = thread.settings.iter().find(|s| s.role == Role::Effort).map(|setting| {
             self.anchor(
                 "effort",
-                segment(colors, option_face(colors, "effort-button", Glyph::Gauge, setting.current_name().to_string(), "Reasoning effort"), false, true)
+                segment(colors, option_face(colors, "effort-button", Glyph::Gauge, setting.current_name().to_string(), "Reasoning effort", self.effort_open), false, true)
                     .when(self.effort_open, |s| s.bg(rgb(colors.popover_hover)).text_color(rgb(colors.text)))
                     .on_click(cx.listener(|s, _, _, cx| {
                         if s.dismissed.take().is_some_and(|(a, at)| a == "effort" && at.elapsed() < Duration::from_millis(400)) {

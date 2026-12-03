@@ -209,6 +209,11 @@ impl Workspace {
             .inset_0(),
         )
     }
+    /// Whether the popover opened from trigger `id` is showing; its tooltip
+    /// would only cover the menu then.
+    pub(super) fn popover_open(&self, id: &str) -> bool {
+        self.popup.is_some() && self.popup_anchor == Some(id)
+    }
     /// A trigger that opens a popover built from live workspace state.
     pub(super) fn popover_trigger(
         &self,
