@@ -972,10 +972,14 @@ impl Element for ComposerElement {
         let mut layout_style = gpui::Style::default();
         layout_style.size.width = relative(1.).into();
         let id = window.request_measured_layout(layout_style, move |known, available, window, cx| {
-            let width = known.width.unwrap_or(match available.width {
-                AvailableSpace::Definite(w) => w,
-                _ => Pixels::MAX,
-            });
+            let width = match (known.width, available.width) {
+                (Some(w), _) | (None, AvailableSpace::Definite(w)) => w,
+                // Asked how wide it would like to be, before its width is
+                // known: no wider than it's given. Claiming all the width
+                // there is starved the panel beside the chat of its own, and
+                // the commit field there was laid out 0px wide.
+                _ => return size(px(0.), style.line_height * min as f32),
+            };
             let rows = composer.update(cx, |c, _| {
                 let key = key(c.revision, width, &style);
                 c.layout_for(key, window).rows.len()

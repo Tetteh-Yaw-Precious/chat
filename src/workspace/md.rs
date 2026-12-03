@@ -377,7 +377,11 @@ impl Element for Chips {
         self.child.prepaint(window, cx);
     }
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
-        self.keep_chips_whole(bounds.size.width, window);
+        // The width the text wrapped at, not the one it painted at: a line of
+        // nothing but chips narrows once one moves down, and taking that for a
+        // new width would drop the break and bring it back, every frame.
+        let wrap = self.layout.line_layout_for_index(0).and_then(|l| l.wrap_width).unwrap_or(bounds.size.width);
+        self.keep_chips_whole(wrap, window);
         let line = self.layout.line_height();
         let scale = window.scale_factor();
         // Each chip's pill and where its icon goes, laid out before the text is painted.
@@ -423,7 +427,7 @@ impl Chips {
     /// GPUI may break a line at any space or mark, a chip's no-break spaces
     /// included, and a chip split across lines can't be a pill. So one that
     /// splits starts the next line instead: noted here, it's broken before on
-    /// the next frame. At a new width the notes go, and are found again.
+    /// the next frame. At a new wrap width the notes go, and are found again.
     fn keep_chips_whole(&self, width: Pixels, window: &mut Window) {
         let split: Vec<usize> = (0..self.chips.len())
             .filter(|&i| {

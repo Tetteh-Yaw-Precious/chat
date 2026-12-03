@@ -1266,6 +1266,7 @@ impl Workspace {
                     .px(px(14.))
                     .pt(px(12.))
                     .pb(px(6.))
+                    .debug_selector(|| "commit-field".into())
                     // Commit messages are set in the code font, as in a terminal.
                     .mono_font()
                     .text_size(px(crate::theme::mono_size()))

@@ -33,6 +33,139 @@ pub struct ToolCall {
     /// Files the call read or touched.
     #[serde(default)]
     pub locations: Vec<PathBuf>,
+    /// The subagent the call started, with what it has said and done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<Subagent>,
+}
+
+/// A subagent's own transcript: its prose, thinking and tool calls, kept apart
+/// from the thread's so parallel subagents don't interleave there.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Subagent {
+    /// The kind of agent, e.g. `Explore`, when the call named one.
+    pub kind: Option<String>,
+    pub prompt: Option<String>,
+    pub blocks: Vec<Block>,
+}
+
+impl ToolCall {
+    /// A subagent call still at work: the call itself, or one of the subagent's
+    /// own, which go on after the call returns when it runs in the background.
+    pub fn working(&self) -> bool {
+        let busy = |s: Status| matches!(s, Status::Pending | Status::Running);
+        busy(self.status) || self.subagent.as_ref().is_some_and(|sub| tools(&sub.blocks).iter().any(|t| busy(t.status)))
+    }
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            title: String::new(),
+            kind: Kind::Other,
+            status: Status::Pending,
+            diffs: Vec::new(),
+            output: String::new(),
+            locations: Vec::new(),
+            subagent: None,
+        }
+    }
+}
+
+/// Every tool call in `blocks`, a subagent's calls right after the call that started it.
+pub fn tools(blocks: &[Block]) -> Vec<&ToolCall> {
+    let mut out = Vec::new();
+    fn walk<'a>(blocks: &'a [Block], out: &mut Vec<&'a ToolCall>) {
+        for block in blocks {
+            if let Block::Tool(t) = block {
+                out.push(t);
+                if let Some(sub) = &t.subagent {
+                    walk(&sub.blocks, out);
+                }
+            }
+        }
+    }
+    walk(blocks, &mut out);
+    out
+}
+
+/// The tool call `id` in `blocks` or in any subagent's, latest first.
+fn find_tool<'a>(blocks: &'a mut [Block], id: &str) -> Option<&'a mut ToolCall> {
+    for block in blocks.iter_mut().rev() {
+        if let Block::Tool(t) = block {
+            if t.id == id {
+                return Some(t);
+            }
+            if let Some(found) = t.subagent.as_mut().and_then(|sub| find_tool(&mut sub.blocks, id)) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// The tool call `id` in the thread or one of its subagents, latest first.
+pub fn find_subagent<'a>(blocks: &'a [Block], id: &str) -> Option<&'a ToolCall> {
+    tools(blocks).into_iter().rev().find(|t| t.id == id && t.subagent.is_some())
+}
+
+/// Fold a piece of prose, thinking or a tool call into `blocks`. Tool ids are
+/// matched only from `start`, where ids are known to be unique.
+fn apply_activity(blocks: &mut Vec<Block>, start: usize, event: Event) {
+    match event {
+        Event::Text(text) => match blocks.last_mut() {
+            Some(Block::Text(existing)) => existing.push_str(&text),
+            _ => blocks.push(Block::Text(text)),
+        },
+        Event::Thought(text) => match blocks.last_mut() {
+            Some(Block::Thought(existing)) => existing.push_str(&text),
+            _ => blocks.push(Block::Thought(text)),
+        },
+        Event::Tool { id, patch } => {
+            let start = start.min(blocks.len());
+            let at = blocks[start..].iter().rposition(|b| matches!(b, Block::Tool(t) if t.id == id)).map(|i| i + start);
+            let at = at.unwrap_or_else(|| {
+                blocks.push(Block::Tool(ToolCall::new(id)));
+                blocks.len() - 1
+            });
+            let Block::Tool(tool) = &mut blocks[at] else { unreachable!() };
+            if let Some(title) = patch.title {
+                tool.title = title;
+            }
+            if let Some(kind) = patch.kind {
+                tool.kind = kind;
+            }
+            if let Some(status) = patch.status {
+                tool.status = status;
+            }
+            if let Some(diffs) = patch.diffs {
+                tool.diffs = diffs;
+            }
+            if let Some(output) = patch.output {
+                tool.output = output;
+            }
+            if let Some(locations) = patch.locations {
+                tool.locations = locations;
+            }
+            if let Some(input) = patch.subagent {
+                let sub = tool.subagent.get_or_insert_with(Default::default);
+                sub.kind = input.kind.or(sub.kind.take());
+                sub.prompt = input.prompt.or(sub.prompt.take());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A turn that ends leaves no tool call running, a subagent's included.
+fn settle(blocks: &mut [Block]) {
+    for block in blocks {
+        if let Block::Tool(t) = block {
+            if matches!(t.status, Status::Pending | Status::Running) {
+                t.status = Status::Failed;
+            }
+            if let Some(sub) = &mut t.subagent {
+                settle(&mut sub.blocks);
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,12 +216,9 @@ pub struct TurnRecord {
 /// Count what a turn's blocks did into `record`: tool calls by kind, the
 /// lines and files its finished edits changed, and permission answers.
 pub fn tally(turn: &[Block], record: &mut TurnRecord) {
-    let kind_of = |id: &str| {
-        turn.iter().find_map(|b| match b {
-            Block::Tool(t) if t.id == id => Some(t.kind),
-            _ => None,
-        })
-    };
+    // A subagent's calls count with the turn that started it.
+    let calls = tools(turn);
+    let kind_of = |id: &str| calls.iter().find(|t| t.id == id).map(|t| t.kind);
     let mut bump = |name: &str, calls: u32, denied: u32| match record.tools.iter_mut().find(|t| t.0 == name) {
         Some(t) => {
             t.1 += calls;
@@ -98,21 +228,21 @@ pub fn tally(turn: &[Block], record: &mut TurnRecord) {
     };
     let (mut adds, mut dels, mut allowed, mut denied) = (0, 0, 0, 0);
     let mut files: Vec<&Path> = Vec::new();
-    for block in turn {
-        match block {
-            Block::Tool(t) => {
-                bump(kind_name(t.kind), 1, 0);
-                if t.status == Status::Done {
-                    for d in &t.diffs {
-                        let (a, r) = count(d.old.as_deref().unwrap_or(""), &d.new);
-                        adds += a as u64;
-                        dels += r as u64;
-                        if !files.contains(&d.path.as_path()) {
-                            files.push(&d.path);
-                        }
-                    }
+    for t in &calls {
+        bump(kind_name(t.kind), 1, 0);
+        if t.status == Status::Done {
+            for d in &t.diffs {
+                let (a, r) = count(d.old.as_deref().unwrap_or(""), &d.new);
+                adds += a as u64;
+                dels += r as u64;
+                if !files.contains(&d.path.as_path()) {
+                    files.push(&d.path);
                 }
             }
+        }
+    }
+    for block in turn {
+        match block {
             Block::Permission(p) => match p.allowed() {
                 Some(true) => allowed += 1,
                 Some(false) => {
@@ -622,11 +752,12 @@ impl Thread {
     }
     /// A turn that ends leaves no tool call running.
     fn settle_tools(&mut self) {
+        settle(&mut self.blocks);
+    }
+    fn settle_tools_in_subagents(&mut self) {
         for block in &mut self.blocks {
-            if let Block::Tool(t) = block
-                && matches!(t.status, Status::Pending | Status::Running)
-            {
-                t.status = Status::Failed;
+            if let Block::Tool(ToolCall { subagent: Some(sub), .. }) = block {
+                settle(&mut sub.blocks);
             }
         }
     }
@@ -656,59 +787,17 @@ impl Thread {
                     self.advance_follow_ups();
                 }
             }
-            Event::Text(text) => match self.blocks.last_mut() {
-                Some(Block::Text(existing)) => existing.push_str(&text),
-                _ => self.blocks.push(Block::Text(text)),
+            // Ids are only unique within a session, and a restored thread may
+            // be on a new one; only this turn's calls can be the same call.
+            event @ (Event::Text(_) | Event::Thought(_) | Event::Tool { .. }) => apply_activity(&mut self.blocks, self.turn_start, event),
+            Event::Sub { parent, event } => match find_tool(&mut self.blocks, &parent) {
+                Some(tool) => {
+                    let sub = tool.subagent.get_or_insert_with(Default::default);
+                    apply_activity(&mut sub.blocks, 0, *event);
+                }
+                // A subagent whose call never arrived still shows, in the thread.
+                None => apply_activity(&mut self.blocks, self.turn_start, *event),
             },
-            Event::Thought(text) => match self.blocks.last_mut() {
-                Some(Block::Thought(existing)) => existing.push_str(&text),
-                _ => self.blocks.push(Block::Thought(text)),
-            },
-            Event::Tool { id, patch } => {
-                // Ids are only unique within a session, and a restored thread may
-                // be on a new one; only this turn's calls can be the same call.
-                let existing = self.blocks[self.turn_start..]
-                    .iter_mut()
-                    .rev()
-                    .find_map(|b| match b {
-                        Block::Tool(t) if t.id == id => Some(t),
-                        _ => None,
-                    });
-                let tool = match existing {
-                    Some(tool) => tool,
-                    None => {
-                        self.blocks.push(Block::Tool(ToolCall {
-                            id,
-                            title: String::new(),
-                            kind: Kind::Other,
-                            status: Status::Pending,
-                            diffs: Vec::new(),
-                            output: String::new(),
-                            locations: Vec::new(),
-                        }));
-                        let Some(Block::Tool(tool)) = self.blocks.last_mut() else { unreachable!() };
-                        tool
-                    }
-                };
-                if let Some(title) = patch.title {
-                    tool.title = title;
-                }
-                if let Some(kind) = patch.kind {
-                    tool.kind = kind;
-                }
-                if let Some(status) = patch.status {
-                    tool.status = status;
-                }
-                if let Some(diffs) = patch.diffs {
-                    tool.diffs = diffs;
-                }
-                if let Some(output) = patch.output {
-                    tool.output = output;
-                }
-                if let Some(locations) = patch.locations {
-                    tool.locations = locations;
-                }
-            }
             Event::Plan(plan) => self.plan = plan,
             Event::Settings(settings) => self.settings = settings,
             Event::Usage { used, size, cost } => {
@@ -850,6 +939,8 @@ impl Thread {
     /// process that is gone. `saved_at` is when it was last written, about when
     /// the agent last did anything, so a cut-off turn's work ends there.
     pub fn settle(&mut self, saved_at: Option<i64>) {
+        // A background subagent can outlive its turn, and so the process.
+        self.settle_tools_in_subagents();
         if self.state.busy() {
             self.dismiss_permissions();
             self.settle_tools();
@@ -873,10 +964,7 @@ impl Thread {
 /// Every file finished edits in `blocks` touched, in the order first touched.
 fn changes_in(blocks: &[Block]) -> Vec<Change> {
     let mut changes: Vec<Change> = Vec::new();
-    let done = blocks.iter().filter_map(|b| match b {
-        Block::Tool(t) if t.status == Status::Done => Some(&t.diffs),
-        _ => None,
-    });
+    let done = tools(blocks).into_iter().filter(|t| t.status == Status::Done).map(|t| &t.diffs);
     for diff in done.flatten() {
         match changes.iter_mut().find(|c| c.path == diff.path) {
             Some(change) => change.new = diff.new.clone(),
@@ -908,11 +996,8 @@ impl Thread {
     /// It is what the agent has looked at, as far as it reports, not a token count.
     pub fn files(&self) -> Vec<(PathBuf, Touch)> {
         let mut seen: Vec<(PathBuf, Touch)> = Vec::new();
-        let tools = self.blocks.iter().rev().filter_map(|b| match b {
-            Block::Tool(t) if t.status != Status::Failed => Some(t),
-            _ => None,
-        });
-        for tool in tools {
+        let tools = tools(&self.blocks);
+        for tool in tools.into_iter().rev().filter(|t| t.status != Status::Failed) {
             let edited = tool.diffs.iter().map(|d| (d.path.clone(), if d.old.is_none() { Touch::Created } else { Touch::Edited }));
             let read = tool.locations.iter().map(|p| (p.clone(), if tool.kind == Kind::Edit { Touch::Edited } else { Touch::Read }));
             for (path, touch) in edited.chain(read) {
@@ -1249,6 +1334,45 @@ mod tests {
         t.apply(read(Status::Running));
         let tools: Vec<_> = t.blocks.iter().filter_map(|b| if let Block::Tool(c) = b { Some(c.status) } else { None }).collect();
         assert_eq!(tools, [Status::Done, Status::Running]);
+    }
+
+    #[test]
+    fn subagent_activity_stays_under_its_call() {
+        let mut t = Thread::new(1, 0);
+        let child = |event| Event::Sub { parent: "agent".into(), event: Box::new(event) };
+        t.apply(Event::Text("Delegating. ".into()));
+        t.apply(Event::Tool {
+            id: "agent".into(),
+            patch: ToolPatch {
+                title: Some("Find the parser".into()),
+                status: Some(Status::Running),
+                subagent: Some(crate::agent::SubagentInput { kind: Some("Explore".into()), prompt: Some("Look".into()) }),
+                ..Default::default()
+            },
+        });
+        t.apply(child(Event::Text("Found ".into())));
+        t.apply(child(edit("e1", Status::Running, "x", "y")));
+        t.apply(child(Event::Text("it.".into())));
+        t.apply(child(edit("e1", Status::Done, "x", "y")));
+        t.apply(Event::Text("Done.".into()));
+
+        assert_eq!(t.blocks.len(), 3, "the subagent's work stays out of the thread");
+        let call = find_subagent(&t.blocks, "agent").unwrap();
+        let sub = call.subagent.as_ref().unwrap();
+        assert_eq!((sub.kind.as_deref(), sub.prompt.as_deref()), (Some("Explore"), Some("Look")));
+        assert!(matches!(&sub.blocks[..], [Block::Text(a), Block::Tool(e), Block::Text(b)] if a == "Found " && e.status == Status::Done && b == "it."));
+        assert_eq!(t.changes().len(), 1, "a subagent's edits are the thread's changes");
+        assert_eq!(t.files(), vec![(PathBuf::from("a.rs"), Touch::Edited)]);
+
+        // An update for a call that never arrived lands in the thread.
+        t.apply(Event::Sub { parent: "gone".into(), event: Box::new(Event::Text(" More.".into())) });
+        assert!(matches!(t.blocks.last(), Some(Block::Text(text)) if text == "Done. More."));
+
+        // Ending the turn settles the subagent's calls too.
+        t.apply(child(edit("e2", Status::Running, "y", "z")));
+        t.apply(Event::Closed(None));
+        let sub = find_subagent(&t.blocks, "agent").unwrap().subagent.as_ref().unwrap();
+        assert!(matches!(sub.blocks.last(), Some(Block::Tool(e)) if e.status == Status::Failed));
     }
 
     #[test]

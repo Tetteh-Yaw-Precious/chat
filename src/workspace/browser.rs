@@ -903,6 +903,10 @@ pub(super) fn crop(a: &Annotation) -> Rect {
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)] // objc's macros test cfgs of their own.
 pub(super) fn reclaim_keys(window: &Window) {
+    // A test's window has no AppKit view behind it, and panics when asked for one.
+    if cfg!(test) {
+        return;
+    }
     use objc::runtime::{BOOL, NO, Object};
     use objc::{msg_send, sel, sel_impl};
     use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};

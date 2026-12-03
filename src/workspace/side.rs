@@ -1,7 +1,7 @@
 //! The right panel: agent context, Git changes, and the project's files.
 use super::ui::*;
 use super::*;
-use crate::{agent::Step, icons::Glyph, model::Touch};
+use crate::{agent::{Status, Step}, icons::Glyph, model::Touch};
 use gpui_component::{Icon, IconName, Sizable, scroll::ScrollableElement, tooltip::Tooltip};
 
 fn side_glyph(side: Side) -> Icon {
@@ -198,6 +198,40 @@ impl Workspace {
             );
         }
 
+        // Subagents the thread started, newest first; each opens in a tab.
+        let subagents: Vec<_> = crate::model::tools(&thread.blocks).into_iter().filter(|t| t.subagent.is_some()).rev().collect();
+        let working = subagents.iter().filter(|t| t.working()).count();
+        let shown_tab = match self.tabs.get(self.active).map(|t| &t.kind) {
+            Some(TabKind::Subagent(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        let mut subagent_rows = col();
+        for (i, tool) in subagents.iter().take(FILES_SHOWN).enumerate() {
+            let status = if tool.working() { Status::Running } else { tool.status };
+            let kind = tool.subagent.as_ref().and_then(|s| s.kind.clone()).unwrap_or_default();
+            let title = if tool.title.trim().is_empty() { "Subagent".to_string() } else { tool.title.clone() };
+            let id = tool.id.clone();
+            subagent_rows = subagent_rows.child(
+                row()
+                    .id(("context-subagent", i))
+                    .h(px(26.))
+                    .mx_1()
+                    .px_2()
+                    .gap_2()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)))
+                    .when(shown_tab == Some(tool.id.as_str()), |s| s.bg(rgb(colors.hover)))
+                    .child(super::chat::subagent_mark(colors, status))
+                    .child(one_line(title, 18.).flex_1().min_w_0())
+                    .child(label(colors, kind))
+                    .on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::Subagent(id.clone()), cx))),
+            );
+        }
+        if subagents.len() > FILES_SHOWN {
+            subagent_rows = subagent_rows.child(label(colors, format!("{} more", subagents.len() - FILES_SHOWN)).px_3().py_1());
+        }
+
         // What the agent has looked at and changed, newest first.
         let changes = thread.changes();
         let files = thread.files();
@@ -288,6 +322,10 @@ impl Workspace {
                 let total = thread.plan.len();
                 let done = thread.plan.iter().filter(|(step, _)| *step == Step::Done).count();
                 s.child(section(colors, format!("Plan · {done} of {total} done"), None)).child(plan)
+            })
+            .when(!subagents.is_empty(), |s| {
+                let title = if working > 0 { format!("Subagents · {working} working") } else { "Subagents".to_string() };
+                s.child(section(colors, title, Some(subagents.len()))).child(subagent_rows)
             })
             .when(!prototypes.is_empty(), |s| s.child(section(colors, "Prototypes", Some(prototypes.len()))).child(prototype_rows))
             .when(!files.is_empty(), |s| s.child(section(colors, "Files", Some(files.len()))).child(file_rows))

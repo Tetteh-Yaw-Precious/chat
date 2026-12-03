@@ -129,6 +129,8 @@ pub enum TabKind {
     Browser(usize),
     /// A repository's commit graph, by its root.
     Commits(PathBuf),
+    /// A subagent's transcript, by the id of the current thread's call that started it.
+    Subagent(String),
 }
 
 pub struct Tab {
@@ -316,6 +318,7 @@ pub struct Workspace {
     /// Empty the composer on the next render, outside the action that sent it.
     clear_composer: bool,
     transcript: ScrollHandle,
+    subagent_scroll: ScrollHandle,
     /// Keep the transcript pinned to its end as output streams in. Scrolling up
     /// lets go; scrolling back to the end, sending, or switching threads takes hold again.
     follow: bool,
@@ -636,6 +639,7 @@ impl Workspace {
             commands_dismissed: false,
             clear_composer: false,
             transcript: ScrollHandle::new(),
+            subagent_scroll: ScrollHandle::new(),
             follow: true,
             holding_transcript: None,
             thread_panels: cx.new(|_| ResizableState::default()),
@@ -974,6 +978,14 @@ impl Workspace {
         }
         self.selection.borrow_mut().clear();
         self.active = 0;
+        // A subagent tab shows one of the thread's calls; another thread has none of them.
+        if let Some(t) = self.projects[self.project].threads.get(index) {
+            let blocks = &t.blocks;
+            self.tabs.retain(|tab| match &tab.kind {
+                TabKind::Subagent(id) => crate::model::find_subagent(blocks, id).is_some(),
+                _ => true,
+            });
+        }
         self.follow = true;
         self.transcript.scroll_to_bottom();
         if let Some(t) = self.current_thread_mut() {

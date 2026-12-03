@@ -5,7 +5,7 @@ use crate::{
     agent::{Answer, Kind, QuestionKind, Status},
     icons::Glyph,
     menu::{Entry, Item},
-    model::{Ask, AskOutcome, Permission, ToolCall},
+    model::{Ask, AskOutcome, Permission, Subagent, ToolCall},
 };
 use gpui_component::{Icon, IconName, scroll::ScrollableElement, input::Input, tooltip::Tooltip};
 
@@ -146,7 +146,8 @@ fn thought_lines(text: &str) -> Vec<SharedString> {
 fn is_activity(block: &Block) -> bool {
     match block {
         Block::Thought(_) => true,
-        Block::Tool(tool) => tool.diffs.is_empty(),
+        // A subagent is work handed off, not a step: it stays in view.
+        Block::Tool(tool) => tool.diffs.is_empty() && tool.subagent.is_none(),
         _ => false,
     }
 }
@@ -254,6 +255,30 @@ fn activity_summary(blocks: &[Block]) -> String {
         first.make_ascii_uppercase();
     }
     line
+}
+
+/// What a subagent was sent to do, as its call names it.
+fn subagent_title(tool: &ToolCall) -> String {
+    if tool.title.trim().is_empty() { "Subagent".to_string() } else { tool.title.clone() }
+}
+
+/// A subagent's state: a spinner while it works, a mark once it's done.
+pub(super) fn subagent_mark(colors: Palette, status: Status) -> AnyElement {
+    match status {
+        Status::Running => spinner(colors).into_any_element(),
+        Status::Failed => icon(IconName::CircleX).size(px(13.)).text_color(rgb(colors.red)).into_any_element(),
+        Status::Done => icon(IconName::Bot).size(px(13.)).text_color(rgb(colors.blue)).into_any_element(),
+        Status::Pending => icon(IconName::Bot).size(px(13.)).text_color(rgb(colors.quiet)).into_any_element(),
+    }
+}
+
+/// The key a subagent's open tool calls and folds are kept under, apart from
+/// any thread's: a thread's key is its small id, this one has the top bit set.
+pub(super) fn subagent_scope(thread: usize, id: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (thread, id).hash(&mut hasher);
+    (hasher.finish() as usize) | (1 << (usize::BITS - 1))
 }
 
 /// Chips for dropped or pasted paths, a space after each.
@@ -766,6 +791,9 @@ impl Workspace {
                 .text_color(rgb(if tool.kind == Kind::Edit { colors.amber } else { colors.quiet }))
                 .into_any_element(),
         };
+        if let Some(sub) = &tool.subagent {
+            return self.subagent_line(colors, index, tool, sub, cx);
+        }
         if !tool.diffs.is_empty() {
             let mut lines = col();
             for (i, diff) in tool.diffs.iter().enumerate() {
@@ -933,6 +961,153 @@ impl Workspace {
                     )
                 }),
         )
+    }
+
+    /// A subagent in the transcript: its task and how far it got, opening its
+    /// own transcript in a tab.
+    fn subagent_line(&self, colors: Palette, index: usize, tool: &ToolCall, sub: &Subagent, cx: &mut Context<Self>) -> Div {
+        let steps = crate::model::tools(&sub.blocks).len();
+        let detail = match steps {
+            0 => String::new(),
+            1 => "1 step".to_string(),
+            n => format!("{n} steps"),
+        };
+        let id = tool.id.clone();
+        let group = SharedString::from(format!("subagent-{index}"));
+        div().child(
+            row()
+                .id(("subagent", index))
+                .group(group.clone())
+                .h(px(26.))
+                .mx(px(-8.))
+                .px_2()
+                .gap(px(7.))
+                .rounded(px(5.))
+                .text_size(px(crate::theme::scaled_ui(12.5)))
+                .text_color(rgb(colors.muted))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(colors.hover)))
+                .child(subagent_mark(colors, if tool.working() { Status::Running } else { tool.status }))
+                .child(div().flex_shrink_0().child(sub.kind.clone().unwrap_or_else(|| "Subagent".into())))
+                .child(
+                    line_with_detail(
+                        subagent_title(tool),
+                        (!detail.is_empty()).then(|| (SharedString::from(detail), Hsla::from(rgb(colors.quiet)))),
+                        18.,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(rgb(colors.text)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .opacity(0.)
+                        .group_hover(group, |s| s.opacity(1.))
+                        .child(icon(IconName::ExternalLink).size(px(12.)).text_color(rgb(colors.quiet))),
+                )
+                .on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::Subagent(id.clone()), cx))),
+        )
+    }
+
+    /// A subagent's own transcript, in its tab: what it was asked, then what it
+    /// said and did.
+    pub(super) fn subagent_view(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let found = self.current_thread().and_then(|t| crate::model::find_subagent(&t.blocks, id).map(|tool| (t, tool)));
+        let Some((thread, tool)) = found else {
+            return empty(colors, IconName::Bot, "Subagent not found", "It belongs to another thread, or that thread is gone.").into_any_element();
+        };
+        let Some(sub) = tool.subagent.as_ref() else { unreachable!() };
+        let scope = subagent_scope(thread.id, id);
+        let running = tool.working();
+        let available = self.subagent_scroll.bounds().size.width;
+        let on_link = self.link_opener(cx);
+        let mut list = col().px_5().pt_4().pb_5().gap(px(6.)).map(|s| {
+            if available > px(0.) { s.w(available.min(px(COLUMN))) } else { s.w_full().max_w(px(COLUMN)) }
+        });
+        let status = match tool.status {
+            _ if running => "Working",
+            Status::Failed => "Failed",
+            _ => "Done",
+        };
+        list = list.child(
+            row()
+                .gap_2()
+                .pb_1()
+                .child(subagent_mark(colors, if running { Status::Running } else { tool.status }))
+                .child(div().flex_1().min_w_0().text_size(px(crate::theme::scaled_ui(15.))).font_weight(FontWeight::MEDIUM).child(subagent_title(tool)))
+                .child(meta(colors, match &sub.kind {
+                    Some(kind) => format!("{kind} · {status}"),
+                    None => status.to_string(),
+                })),
+        );
+        if let Some(prompt) = sub.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
+            list = list.child(
+                div()
+                    .mb_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(rgb(colors.panel))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .text_color(rgb(colors.muted))
+                    .child(md::render(
+                        SharedString::from(format!("subagent-prompt-{scope}")),
+                        prompt.trim(),
+                        md::Breaks::Hard,
+                        colors,
+                        mono(),
+                        px(crate::theme::mono_size()),
+                        None,
+                        Some(on_link.clone()),
+                    )),
+            );
+        }
+        list = list.children(self.block_rows(window, colors, scope, &sub.blocks, running, false, cx));
+        if running {
+            list = list.child(
+                row()
+                    .h(px(28.))
+                    .gap_2()
+                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                    .text_color(rgb(colors.muted))
+                    .child(spinner(colors))
+                    .child("Working…"),
+            );
+        } else if sub.blocks.is_empty() {
+            list = list.child(meta(colors, "It left nothing to show.".to_string()));
+        }
+        // What it handed back to the agent that started it.
+        let result = tool.output.trim();
+        if !running && !result.is_empty() {
+            list = list
+                .child(row().pt_3().child(meta(colors, "Returned".to_string())))
+                .child(div().py(px(5.)).child(md::render(
+                    SharedString::from(format!("subagent-result-{scope}")),
+                    result,
+                    md::Breaks::Hard,
+                    colors,
+                    mono(),
+                    px(crate::theme::mono_size()),
+                    None,
+                    Some(on_link),
+                )));
+        }
+        div()
+            .relative()
+            .size_full()
+            .child(
+                div()
+                    .id(SharedString::from(format!("subagent-{scope}")))
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.subagent_scroll)
+                    .child(list.mx_auto()),
+            )
+            .vertical_scrollbar(&self.subagent_scroll)
+            .into_any_element()
     }
 
     /// An agent that isn't signed in: what is wrong, and the command that fixes
@@ -1464,6 +1639,81 @@ impl Workspace {
         })
     }
 
+    /// A transcript's blocks, one row each, with runs of activity folded as
+    /// the settings say. `scope` keys what's open or picked in them: a thread's
+    /// id, or a subagent's. `live` keeps the last run open while work goes on;
+    /// `selectable` ties the text into the transcript's selection.
+    fn block_rows(&self, window: &Window, colors: Palette, scope: usize, blocks: &[Block], live: bool, selectable: bool, cx: &mut Context<Self>) -> Vec<Div> {
+        let on_link = self.link_opener(cx);
+        let mut rows: Vec<Div> = Vec::new();
+        let now = chrono::Local::now();
+        let mode = self.settings.activity;
+        // Runs of thinking and tool calls fold away once something follows
+        // them; the run the agent is still in stays live.
+        let mut folds: HashMap<usize, usize> = HashMap::new();
+        if mode != ActivityMode::Visible {
+            for run in activity_runs(blocks) {
+                if run.end < blocks.len() || !live || mode == ActivityMode::Hidden {
+                    folds.insert(run.start, run.end);
+                }
+            }
+        }
+        let mut skip_until = 0;
+        for (i, block) in blocks.iter().enumerate() {
+            if i < skip_until {
+                continue;
+            }
+            if let Some(&end) = folds.get(&i) {
+                if mode == ActivityMode::Hidden {
+                    skip_until = end;
+                    continue;
+                }
+                let line = activity_summary(&blocks[i..end]);
+                rows.push(self.summary_line(colors, scope, i, line, cx));
+                if !self.open_summaries.contains(&(scope, i)) {
+                    skip_until = end;
+                    continue;
+                }
+            }
+            rows.push(match block {
+                Block::User(message) => self.user_block(colors, scope, i, message, now, &on_link),
+                Block::TurnEnded { at, worked_ms } => {
+                    row().h(px(22.)).child(meta(colors, format!("Worked for {} · {}", duration(*worked_ms), clock(*at, now))))
+                }
+                Block::Text(text) => div().py(px(5.)).child(md::render(
+                    SharedString::from(format!("md-{}-{i}", scope)),
+                    text.trim(),
+                    md::Breaks::Hard,
+                    colors,
+                    mono(),
+                    px(crate::theme::mono_size()),
+                    selectable.then(|| (self.selection.clone(), i)),
+                    Some(on_link.clone()),
+                )),
+                Block::Thought(text) => self.thought_block(colors, scope, i, text, cx),
+                Block::Tool(tool) => self.tool_block(window, colors, scope, i, tool, cx),
+                Block::Permission(permission) => self.permission_block(colors, permission, cx),
+                Block::Ask(ask) => self.ask_block(window, colors, scope, ask, cx),
+                Block::Notice(text) => row()
+                    .items_start()
+                    .py(px(4.))
+                    .gap_2()
+                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                    .text_color(rgb(colors.muted))
+                    .child(row().h(px(19.)).child(icon(IconName::Info).size(px(13.)).text_color(rgb(colors.quiet))))
+                    .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(text.clone())),
+                Block::SignIn { agent, command } => self.sign_in_block(colors, scope, i, agent, command.as_deref()),
+                Block::Handoff { from, to, at, .. } => row()
+                    .py(px(6.))
+                    .gap_2()
+                    .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
+                    .child(meta(colors, format!("Handed off from {from} to {to} · {}", clock(*at, now))))
+                    .child(div().flex_1().h(px(1.)).bg(rgb(colors.border))),
+            });
+        }
+        rows
+    }
+
     pub(super) fn chat_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let Some(thread) = self.current_thread() else {
@@ -1493,72 +1743,7 @@ impl Workspace {
         let mut list = col().px_5().pt_3().pb_5().gap(px(6.)).map(|s| {
             if available > px(0.) { s.w(available.min(px(COLUMN))) } else { s.w_full().max_w(px(COLUMN)) }
         });
-        let on_link = self.link_opener(cx);
-        let now = chrono::Local::now();
-        let mode = self.settings.activity;
-        // Runs of thinking and tool calls fold away once something follows
-        // them; the run the agent is still in stays live.
-        let mut folds: HashMap<usize, usize> = HashMap::new();
-        if mode != ActivityMode::Visible {
-            for run in activity_runs(&thread.blocks) {
-                if run.end < thread.blocks.len() || !thread.is_active() || mode == ActivityMode::Hidden {
-                    folds.insert(run.start, run.end);
-                }
-            }
-        }
-        let mut skip_until = 0;
-        for (i, block) in thread.blocks.iter().enumerate() {
-            if i < skip_until {
-                continue;
-            }
-            if let Some(&end) = folds.get(&i) {
-                if mode == ActivityMode::Hidden {
-                    skip_until = end;
-                    continue;
-                }
-                let line = activity_summary(&thread.blocks[i..end]);
-                list = list.child(self.summary_line(colors, thread.id, i, line, cx));
-                if !self.open_summaries.contains(&(thread.id, i)) {
-                    skip_until = end;
-                    continue;
-                }
-            }
-            list = list.child(match block {
-                Block::User(message) => self.user_block(colors, thread.id, i, message, now, &on_link),
-                Block::TurnEnded { at, worked_ms } => {
-                    row().h(px(22.)).child(meta(colors, format!("Worked for {} · {}", duration(*worked_ms), clock(*at, now))))
-                }
-                Block::Text(text) => div().py(px(5.)).child(md::render(
-                    SharedString::from(format!("md-{}-{i}", thread.id)),
-                    text.trim(),
-                    md::Breaks::Hard,
-                    colors,
-                    mono(),
-                    px(crate::theme::mono_size()),
-                    Some((self.selection.clone(), i)),
-                    Some(on_link.clone()),
-                )),
-                Block::Thought(text) => self.thought_block(colors, thread.id, i, text, cx),
-                Block::Tool(tool) => self.tool_block(window, colors, thread.id, i, tool, cx),
-                Block::Permission(permission) => self.permission_block(colors, permission, cx),
-                Block::Ask(ask) => self.ask_block(window, colors, thread.id, ask, cx),
-                Block::Notice(text) => row()
-                    .items_start()
-                    .py(px(4.))
-                    .gap_2()
-                    .text_size(px(crate::theme::scaled_ui(12.5)))
-                    .text_color(rgb(colors.muted))
-                    .child(row().h(px(19.)).child(icon(IconName::Info).size(px(13.)).text_color(rgb(colors.quiet))))
-                    .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(text.clone())),
-                Block::SignIn { agent, command } => self.sign_in_block(colors, thread.id, i, agent, command.as_deref()),
-                Block::Handoff { from, to, at, .. } => row()
-                    .py(px(6.))
-                    .gap_2()
-                    .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
-                    .child(meta(colors, format!("Handed off from {from} to {to} · {}", clock(*at, now))))
-                    .child(div().flex_1().h(px(1.)).bg(rgb(colors.border))),
-            });
-        }
+        list = list.children(self.block_rows(window, colors, thread.id, &thread.blocks, thread.is_active(), true, cx));
         for (n, queued) in thread.queued.iter().enumerate() {
             list = list.child(self.queued_block(colors, n, &queued.shown));
         }
@@ -1741,6 +1926,7 @@ mod tests {
             diffs: vec![],
             output: String::new(),
             locations: file.map(|f| vec![f.into()]).unwrap_or_default(),
+            subagent: None,
         })
     }
 

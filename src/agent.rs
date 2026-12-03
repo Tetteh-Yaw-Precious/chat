@@ -15,7 +15,7 @@ use agent_client_protocol::{
             RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
             SessionConfigOptionCategory, SessionConfigSelectOptions, SessionModeState, SessionNotification,
             SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent, ImageContent,
-            ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+            Meta, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
         },
     },
 };
@@ -208,6 +208,16 @@ pub struct ToolPatch {
     pub output: Option<String>,
     /// Files the call read or touched.
     pub locations: Option<Vec<PathBuf>>,
+    /// Set when the call starts a subagent (Claude's Agent or Task tool).
+    pub subagent: Option<SubagentInput>,
+}
+
+/// What a subagent was asked to do, from the input of the call that started it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubagentInput {
+    /// The kind of agent, e.g. `Explore`, when the call named one.
+    pub kind: Option<String>,
+    pub prompt: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -489,6 +499,8 @@ pub enum Event {
     Text(String),
     Thought(String),
     Tool { id: String, patch: ToolPatch },
+    /// Something a subagent said or did, under the id of the tool call that started it.
+    Sub { parent: String, event: Box<Event> },
     Plan(Vec<(Step, String)>),
     Settings(Vec<Setting>),
     /// Context window use, in tokens, and what the session has cost so far
@@ -749,9 +761,11 @@ async fn run(
                             .collect(),
                     });
                     // The request also describes its tool call, sometimes for the first time.
-                    let _ = events.unbounded_send(Event::Tool {
-                        id: request.tool_call.tool_call_id.to_string(),
-                        patch: patch(request.tool_call.fields),
+                    let meta = request.tool_call.meta.as_ref();
+                    let tool = Event::Tool { id: request.tool_call.tool_call_id.to_string(), patch: patch(request.tool_call.fields, meta) };
+                    let _ = events.unbounded_send(match parent(meta) {
+                        Some(parent) => Event::Sub { parent, event: Box::new(tool) },
+                        None => tool,
                     });
                     Ok(())
                 }
@@ -1167,8 +1181,13 @@ fn image_block(path: &Path) -> Option<ContentBlock> {
     Some(ContentBlock::Image(ImageContent::new(base64::engine::general_purpose::STANDARD.encode(bytes), mime)))
 }
 
-fn patch(fields: ToolCallUpdateFields) -> ToolPatch {
+fn patch(fields: ToolCallUpdateFields, meta: Option<&Meta>) -> ToolPatch {
     let (mut diffs, mut output) = (None, None);
+    let name = fields.name.as_deref().or_else(|| claude_meta(meta, "toolName").and_then(|v| v.as_str()));
+    let input = fields.raw_input.as_ref();
+    let field = |key: &str| input.and_then(|i| i.get(key)).and_then(|v| v.as_str()).map(str::to_string);
+    let subagent = (matches!(name, Some("Agent" | "Task")) || field("subagent_type").is_some())
+        .then(|| SubagentInput { kind: field("subagent_type"), prompt: field("prompt") });
     if let Some(content) = fields.content {
         let mut found = Vec::new();
         let mut said = String::new();
@@ -1209,18 +1228,44 @@ fn patch(fields: ToolCallUpdateFields) -> ToolPatch {
         diffs,
         output,
         locations: fields.locations.map(|l| l.into_iter().map(|l| l.path).collect()),
+        subagent,
     }
 }
 
+/// A value Claude's adapter puts under `_meta.claudeCode`.
+fn claude_meta<'a>(meta: Option<&'a Meta>, key: &str) -> Option<&'a serde_json::Value> {
+    meta?.get("claudeCode")?.get(key)
+}
+
+/// The tool call of the subagent that sent an update, when one did.
+fn parent(meta: Option<&Meta>) -> Option<String> {
+    claude_meta(meta, "parentToolUseId")?.as_str().map(str::to_string)
+}
+
 fn translate(update: SessionUpdate) -> Option<Event> {
-    Some(match update {
-        SessionUpdate::AgentMessageChunk(chunk) => Event::Text(text(chunk.content)?),
-        SessionUpdate::AgentThoughtChunk(chunk) => Event::Thought(text(chunk.content)?),
+    // A subagent's prose and tool calls come stamped with its Agent call's id.
+    let (parent, event) = match update {
+        SessionUpdate::AgentMessageChunk(chunk) => (parent(chunk.meta.as_ref()), Event::Text(text(chunk.content)?)),
+        SessionUpdate::AgentThoughtChunk(chunk) => (parent(chunk.meta.as_ref()), Event::Thought(text(chunk.content)?)),
         SessionUpdate::ToolCall(call) => {
             let update = ToolCallUpdate::from(call);
-            Event::Tool { id: update.tool_call_id.to_string(), patch: patch(update.fields) }
+            let meta = update.meta.as_ref();
+            (parent(meta), Event::Tool { id: update.tool_call_id.to_string(), patch: patch(update.fields, meta) })
         }
-        SessionUpdate::ToolCallUpdate(update) => Event::Tool { id: update.tool_call_id.to_string(), patch: patch(update.fields) },
+        SessionUpdate::ToolCallUpdate(update) => {
+            let meta = update.meta.as_ref();
+            (parent(meta), Event::Tool { id: update.tool_call_id.to_string(), patch: patch(update.fields, meta) })
+        }
+        other => return translate_session(other),
+    };
+    Some(match parent {
+        Some(parent) => Event::Sub { parent, event: Box::new(event) },
+        None => event,
+    })
+}
+
+fn translate_session(update: SessionUpdate) -> Option<Event> {
+    Some(match update {
         SessionUpdate::Plan(plan) => Event::Plan(
             plan.entries
                 .into_iter()
@@ -1567,5 +1612,44 @@ mod tests {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod subagent_tests {
+    use super::*;
+
+    fn update(json: serde_json::Value) -> Option<Event> {
+        translate(serde_json::from_value::<SessionUpdate>(json).unwrap())
+    }
+
+    #[test]
+    fn subagent_updates_are_filed_under_their_call() {
+        // The Agent call itself, as Claude's adapter announces it.
+        let Some(Event::Tool { id, patch }) = update(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "toolu_agent", "title": "Find the parser", "kind": "think", "status": "pending",
+            "rawInput": { "description": "Find the parser", "subagent_type": "Explore", "prompt": "Where is it?" },
+            "_meta": { "claudeCode": { "toolName": "Agent" } }
+        })) else { panic!() };
+        assert_eq!(id, "toolu_agent");
+        assert_eq!(patch.subagent, Some(SubagentInput { kind: Some("Explore".into()), prompt: Some("Where is it?".into()) }));
+
+        let sub = update(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "toolu_read", "title": "Read md.rs", "kind": "read", "status": "pending",
+            "_meta": { "claudeCode": { "toolName": "Read", "parentToolUseId": "toolu_agent" } }
+        }));
+        let Some(Event::Sub { parent, event }) = sub else { panic!("{sub:?}") };
+        assert_eq!(parent, "toolu_agent");
+        assert!(matches!(*event, Event::Tool { ref id, ref patch } if id == "toolu_read" && patch.subagent.is_none()));
+
+        let said = update(serde_json::json!({
+            "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Found it." },
+            "_meta": { "claudeCode": { "parentToolUseId": "toolu_agent" } }
+        }));
+        assert_eq!(said, Some(Event::Sub { parent: "toolu_agent".into(), event: Box::new(Event::Text("Found it.".into())) }));
+
+        // The main agent's own prose is untouched.
+        let main = update(serde_json::json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Hi" } }));
+        assert_eq!(main, Some(Event::Text("Hi".into())));
     }
 }

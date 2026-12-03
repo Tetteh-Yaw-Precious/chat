@@ -135,6 +135,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
         TabKind::GitOutput(_) => Glyph::Branch.into(),
         TabKind::Browser(_) => Glyph::Globe.into(),
         TabKind::Commits(_) => Glyph::Graph.into(),
+        TabKind::Subagent(_) => IconName::Bot.into(),
     }
 }
 
@@ -1080,6 +1081,15 @@ impl Workspace {
                 let many = self.current_project().roots().len() > 1;
                 ("Commits".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
             }
+            TabKind::Subagent(id) => {
+                let tool = self.current_thread().and_then(|t| crate::model::find_subagent(&t.blocks, id));
+                let kind = tool.and_then(|t| t.subagent.as_ref()?.kind.clone());
+                let title = tool.map(|t| t.title.trim().to_string()).filter(|t| !t.is_empty());
+                match (title, kind) {
+                    (Some(title), kind) => (title, kind.unwrap_or_default()),
+                    (None, kind) => (kind.unwrap_or_else(|| "Subagent".into()), String::new()),
+                }
+            }
         }
     }
 
@@ -1116,6 +1126,10 @@ impl Workspace {
                     TabKind::ServerLog(name, root) => format!("{name} logs · {}", full(root)),
                     TabKind::GitOutput(root) => format!("Git output · {}", full(root)),
                     TabKind::Commits(root) => format!("Commits · {}", full(root)),
+                    TabKind::Subagent(_) => {
+                        let (name, kind) = self.tab_name(&t.kind, cx);
+                        if kind.is_empty() { format!("Subagent · {name}") } else { format!("{kind} subagent · {name}") }
+                    }
                     TabKind::Browser(id) => match self.browsers.get(id) {
                         Some(Ok(b)) => b.read(cx).url.clone(),
                         _ => "Browser".to_string(),
@@ -1257,7 +1271,7 @@ impl Workspace {
                     "Nothing is unstaged in this file anymore. This diff is out of date."
                 })
             }
-            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) => None,
+            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::Subagent(_) => None,
         }
     }
 
@@ -1274,6 +1288,7 @@ impl Workspace {
             TabKind::GitOutput(root) => return self.git_output_view(root, cx),
             TabKind::Browser(id) => return self.browser_view(*id, cx),
             TabKind::Commits(root) => return self.history_view(root, window, cx),
+            TabKind::Subagent(id) => return self.subagent_view(id, window, cx),
         };
         // A Git diff that failed to load already says why in its place.
         let explained = match kind {

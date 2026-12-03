@@ -1039,7 +1039,7 @@ mod tests {
         let mut conn = connect(&dir.join("chat.db")).unwrap();
         migrations::run(&mut conn, &before, |_, _| Ok(())).unwrap();
         let tool = |id: &str, kind, diffs| {
-            Block::Tool(ToolCall { id: id.into(), title: String::new(), kind, status: Status::Done, diffs, output: String::new(), locations: Vec::new() })
+            Block::Tool(ToolCall { id: id.into(), title: String::new(), kind, status: Status::Done, diffs, output: String::new(), locations: Vec::new(), subagent: None })
         };
         let answers = vec![Answer { id: "y".into(), name: "Allow".into(), allow: true }, Answer { id: "n".into(), name: "Reject".into(), allow: false }];
         let blocks = vec![

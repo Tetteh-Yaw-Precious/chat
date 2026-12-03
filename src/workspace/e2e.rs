@@ -1180,6 +1180,37 @@ fn typing_fills_the_composer(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// The commit message field takes a click and the typing after it, with the
+/// chat showing as with any other tab.
+#[gpui::test]
+fn commit_field_takes_typing_beside_the_chat(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.side_open = true;
+        s.side = super::Side::Changes;
+        s.refresh_git(cx);
+    });
+    d.wait("the repository's state", 10, |d| d.read(|s| s.git_snapshot().is_some()));
+    assert_eq!(d.active(), TabKind::Chat);
+    let ws = d.ws.clone();
+    let field = d.cx.debug_bounds("commit-field").expect("the commit field is drawn");
+    d.cx.simulate_mouse_down(field.center(), MouseButton::Left, Modifiers::none());
+    d.cx.simulate_mouse_up(field.center(), MouseButton::Left, Modifiers::none());
+    d.settle();
+    let focused = d.cx.update(|window, cx| gpui::Focusable::focus_handle(ws.read(cx).commit_message.read(cx), cx).is_focused(window));
+    assert!(focused, "a click puts the caret in the commit field");
+    d.keys("f i x");
+    let (commit, composer) = d.cx.update(|_, cx| {
+        let s = ws.read(cx);
+        (s.commit_message.read(cx).value().to_string(), s.composer.read(cx).value().to_string())
+    });
+    assert_eq!((commit.as_str(), composer.as_str()), ("fix", ""), "typing goes to the commit message");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// A chip in the composer is one piece: the caret steps over it, Backspace
 /// takes it whole, undo brings it back, and a copy pastes back as a chip.
 #[gpui::test]
