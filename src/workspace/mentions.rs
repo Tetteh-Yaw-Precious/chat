@@ -575,14 +575,14 @@ mod tests {
     /// as the transcript keeps it, then read by the chip and by the marks.
     #[test]
     fn comments_survive_being_sent() {
-        use super::super::{chat, composer::Draft};
+        use super::super::{comments, composer::Draft, composer_view};
         use super::{comment_mention, quote_mention};
         let tricky = "Use `a < b` & \\escape\n“that” [here] > there — 100%\nok";
         let span = Some((((3, 1), 4), ((3, 2), 9)));
         let chip = comment_mention(quote_mention("the eyes <go> to the message & then"), "the eyes <go> to the message & then", tricky, span);
         let mut draft = Draft::chip(chip);
         draft.push_text(" and more");
-        let shown = chat::replace_file_mentions(&draft, chat::Mentions::Chips);
+        let shown = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Chips);
         let (text, chips, comments) = chat_widgets::md::read_message(&shown);
         assert_eq!(chips, 1, "still one chip: {shown}");
         assert_eq!(comments.len(), 1);
@@ -591,10 +591,10 @@ mod tests {
         assert_eq!(comment.about, "the eyes <go> to the message & then");
         assert_eq!(comment.span, span);
         assert!(text.ends_with(" and more"));
-        let marks: Vec<_> = chat::sent_comments(&shown).collect();
+        let marks: Vec<_> = comments::sent_comments(&shown).collect();
         assert_eq!(marks, [comment.clone()], "the marks read it too");
         // What the agent gets: the quote, then the comment.
-        let sent = chat::replace_file_mentions(&draft, chat::Mentions::Paths);
+        let sent = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Paths);
         assert!(sent.contains("> the eyes <go> to the message & then"));
         assert!(sent.contains(tricky.trim()));
     }

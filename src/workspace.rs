@@ -7,6 +7,8 @@ mod canvas_view;
 mod dev_servers;
 mod served;
 mod chat;
+mod comments;
+mod composer_view;
 mod commands;
 use chat_widgets::composer;
 mod dashboard;
@@ -39,6 +41,7 @@ mod history;
 use chat_widgets::syntax;
 use chat_widgets::terminal;
 mod toast;
+mod transcript;
 mod usage;
 use chat_widgets::bubble;
 pub use terminal::init_terminal_keys;
@@ -407,7 +410,7 @@ pub struct Workspace {
     /// Transcript text quoted into a draft, marked until the chip goes or is sent.
     quote_marks: Vec<select::QuoteMark>,
     /// The comment box open over a selection, until it's added or let go.
-    comment: Option<chat::PendingComment>,
+    comment: Option<comments::PendingComment>,
     /// Lines selected in a file or diff pane.
     line_selection: Option<panes::LineSelection>,
     /// Text selected in a file or diff pane, and which pane it is in.
@@ -1594,9 +1597,9 @@ impl Workspace {
     /// follow-up according to the saved preference.
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         let draft = self.composer.read(cx).content().trimmed();
-        let title = chat::replace_file_mentions(&draft, chat::Mentions::Names);
-        let shown = chat::replace_file_mentions(&draft, chat::Mentions::Chips);
-        let text = chat::replace_file_mentions(&draft, chat::Mentions::Paths);
+        let title = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Names);
+        let shown = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Chips);
+        let text = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Paths);
         let (project, index) = (self.project, self.thread);
         let mode = self.settings.follow_up_mode;
         let Some(thread) = self.current_thread() else {

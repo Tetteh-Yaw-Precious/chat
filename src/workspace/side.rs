@@ -222,7 +222,7 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(colors.hover)))
                     .when(shown_tab == Some(tool.id.as_str()), |s| s.bg(rgb(colors.hover)))
-                    .child(super::chat::subagent_mark(colors, status))
+                    .child(super::transcript::subagent_mark(colors, status))
                     .child(one_line(title, 18.).flex_1().min_w_0())
                     .child(label(colors, kind))
                     .on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::Subagent(id.clone()), cx))),

@@ -1264,7 +1264,7 @@ fn composer_chips_edit_as_one_piece(cx: &mut TestAppContext) {
         (c.value().replace(super::composer::doc::OBJ, "#"), c.chips().len())
     });
     assert_eq!(state(&mut d), ("see # now".to_string(), 1));
-    let sent = d.cx.update(|_, cx| super::chat::replace_file_mentions(&composer.read(cx).content().trimmed(), super::chat::Mentions::Paths));
+    let sent = d.cx.update(|_, cx| super::composer_view::replace_file_mentions(&composer.read(cx).content().trimmed(), super::composer_view::Mentions::Paths));
     assert_eq!(sent, "see @src/main.rs now");
 
     // Four steps back from the end land just after the chip; one more passes it.
@@ -1593,7 +1593,7 @@ fn comments_on_the_transcript(cx: &mut TestAppContext) {
     assert_eq!(marks(&mut d), [true], "marked, with its flag");
 
     // Sent: the draft goes, and the message's chip keeps it marked.
-    let shown = d.cx.update(|_, cx| super::chat::replace_file_mentions(&composer.read(cx).content(), super::chat::Mentions::Chips));
+    let shown = d.cx.update(|_, cx| super::composer_view::replace_file_mentions(&composer.read(cx).content(), super::composer_view::Mentions::Chips));
     d.act(move |s, cx| {
         s.current_thread_mut().unwrap().blocks.push(Block::User(Message { text: shown.clone().into(), at: None }));
         s.quote_marks.clear();
