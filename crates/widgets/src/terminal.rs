@@ -1,7 +1,7 @@
 //! PTY I/O and VT state live off the UI thread; GPUI paints only the visible grid.
 use crate::theme::{Palette, palette};
 use gpui::{prelude::FluentBuilder, *};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::{Duration, Instant}};
 use alacritty_terminal::{
     event::{Event as TerminalEvent, EventListener, Notify, WindowSize},
     event_loop::{EventLoop, Msg, Notifier},
@@ -23,6 +23,9 @@ use std::sync::Arc;
 use super::ui::{icon, icon_button, row};
 
 const HEIGHT: f32 = 20.;
+/// While output streams with the find bar open, look through the scrollback
+/// again at most this often; each look holds the terminal's lock.
+const REFIND: Duration = Duration::from_millis(150);
 /// What reads as a URL in plain output; programs can also mark links themselves (OSC 8).
 const URL: &str = r#"(https?://|file://|mailto:|ftp://|ssh://|git://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{}\^`]+"#;
 actions!(
@@ -60,6 +63,10 @@ struct Find {
     current: Option<usize>,
     /// Output arrived since `matches` was found.
     stale: bool,
+    /// When `matches` was last found: output only finds again after `REFIND`.
+    found_at: Instant,
+    /// A timer is out to find again once output has had `REFIND` to settle.
+    refind_pending: bool,
     _changes: Subscription,
 }
 
@@ -206,9 +213,7 @@ impl TerminalView {
                                 }
                                 _ => {}
                             }
-                            if let Some(find) = s.find.as_mut().filter(|f| f.open) {
-                                find.stale = true;
-                            }
+                            s.output_for_find(cx);
                             cx.notify();
                         })
                         .is_err()
@@ -517,6 +522,8 @@ impl TerminalView {
                 matches: Vec::new(),
                 current: None,
                 stale: false,
+                found_at: Instant::now(),
+                refind_pending: false,
                 _changes: changes,
             });
         }
@@ -543,6 +550,7 @@ impl TerminalView {
     fn refresh_find(&mut self, pick: bool, cx: &mut Context<Self>) {
         let Some(find) = self.find.as_mut().filter(|f| f.open) else { return };
         find.stale = false;
+        find.found_at = Instant::now();
         let needle = find.input.read(cx).value().to_string();
         if needle != find.needle || find.regex.is_none() {
             find.regex = (!needle.is_empty()).then(|| RegexSearch::new(&literal(&needle)).ok()).flatten();
@@ -572,6 +580,30 @@ impl TerminalView {
             self.reveal_match();
         }
         cx.notify();
+    }
+
+    /// Output arrived: the matches are stale. Find again once `REFIND` has
+    /// passed since the last look (render does it when it's already passed),
+    /// so streaming output doesn't rescan the scrollback every frame.
+    fn output_for_find(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_mut().filter(|f| f.open) else { return };
+        find.stale = true;
+        if find.refind_pending {
+            return;
+        }
+        find.refind_pending = true;
+        let wait = REFIND.saturating_sub(find.found_at.elapsed());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |s, cx| {
+                let Some(find) = s.find.as_mut() else { return };
+                find.refind_pending = false;
+                if find.open && find.stale {
+                    s.refresh_find(false, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Step to the next match down (or up), wrapping at the ends.
@@ -822,7 +854,7 @@ impl Render for TerminalView {
             self.focus.focus(window);
             self.request_focus = false;
         }
-        if self.find.as_ref().is_some_and(|f| f.open && f.stale) {
+        if self.find.as_ref().is_some_and(|f| f.open && f.stale && f.found_at.elapsed() >= REFIND) {
             self.refresh_find(false, cx);
         }
         let colors = palette(cx);
@@ -990,45 +1022,53 @@ impl Render for TerminalView {
                                 painter.update(cx, |s, cx| {
                                     let term = s.term.lock();
                                     let content = term.renderable_content();
-                                    // Matches on screen, and whether each is the lit one.
-                                    let (top, bottom) = (
-                                        Line(-(content.display_offset as i32)),
-                                        Line(s.size.rows as i32 - 1 - content.display_offset as i32),
-                                    );
-                                    let hits: Vec<(Match, bool)> = s
-                                        .find
-                                        .as_ref()
-                                        .filter(|f| f.open)
-                                        .map(|f| {
-                                            f.matches
-                                                .iter()
-                                                .enumerate()
-                                                .filter(|(_, m)| m.end().line >= top && m.start().line <= bottom)
-                                                .map(|(i, m)| (m.clone(), Some(i) == f.current))
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
+                                    let offset = content.display_offset as i32;
+                                    let rows = s.size.rows;
+                                    let cell_w = s.cell_width;
+                                    let at = |row: i32, col: usize| {
+                                        bounds.origin + point(px(col as f32 * cell_w), px(row as f32 * HEIGHT))
+                                    };
+                                    // Matches on screen, by row: the columns each covers
+                                    // (inclusive) and whether it's the lit one.
+                                    let mut hits: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); rows];
+                                    if let Some(f) = s.find.as_ref().filter(|f| f.open) {
+                                        let (top, bottom) = (-offset, rows as i32 - 1 - offset);
+                                        // Matches run top to bottom without overlapping.
+                                        let first = f.matches.partition_point(|m| m.end().line.0 < top);
+                                        let last = f.matches.partition_point(|m| m.start().line.0 <= bottom);
+                                        for (i, m) in f.matches.iter().enumerate().take(last).skip(first) {
+                                            let (a, b) = (m.start(), m.end());
+                                            for line in a.line.0.max(top)..=b.line.0.min(bottom) {
+                                                let from = if line == a.line.0 { a.column.0 } else { 0 };
+                                                let to = if line == b.line.0 { b.column.0 } else { usize::MAX };
+                                                hits[(line + offset) as usize].push((from, to, Some(i) == f.current));
+                                            }
+                                        }
+                                    }
+                                    let show_cursor = content.cursor.shape != CursorShape::Hidden
+                                        && content.display_offset == 0
+                                        && focus.is_focused(window)
+                                        && !s.exited;
+                                    // Runs along a row: (row, first column, past the last, what).
+                                    let mut backgrounds: Vec<(i32, usize, usize, u32)> = Vec::new();
+                                    let mut tints: Vec<(i32, usize, usize, bool)> = Vec::new();
+                                    let mut texts: Vec<TextSpan> = Vec::new();
+                                    let mut blocks: Vec<(Point<Pixels>, char, u32)> = Vec::new();
                                     for cell in content.display_iter {
                                         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                                             continue;
                                         }
-                                        let row = cell.point.line.0 + content.display_offset as i32;
-                                        if row < 0 || row >= s.size.rows as i32 {
+                                        let row = cell.point.line.0 + offset;
+                                        if row < 0 || row >= rows as i32 {
                                             continue;
                                         }
-                                        let origin = bounds.origin
-                                            + point(
-                                                px(cell.point.column.0 as f32 * s.cell_width),
-                                                px(row as f32 * HEIGHT),
-                                            );
+                                        let col = cell.point.column.0;
+                                        let wide = cell.flags.contains(Flags::WIDE_CHAR);
+                                        let end = col + if wide { 2 } else { 1 };
                                         let selected = content
                                             .selection
                                             .is_some_and(|r| r.contains(cell.point));
-                                        let cursor = content.cursor.point == cell.point
-                                            && content.cursor.shape != CursorShape::Hidden
-                                            && content.display_offset == 0
-                                            && focus.is_focused(window)
-                                            && !s.exited;
+                                        let cursor = show_cursor && content.cursor.point == cell.point;
                                         let mut fg = ansi_color(cell.fg, colors);
                                         let mut bg = ansi_color(cell.bg, colors);
                                         if cell.flags.contains(Flags::INVERSE) {
@@ -1041,80 +1081,115 @@ impl Render for TerminalView {
                                             bg = colors.code;
                                             fg = colors.background;
                                         }
-                                        let wide = cell.flags.contains(Flags::WIDE_CHAR);
-                                        window.paint_quad(fill(
-                                            Bounds::new(
-                                                origin,
-                                                size(
-                                                    px(s.cell_width * if wide { 2. } else { 1. }),
-                                                    px(HEIGHT),
-                                                ),
-                                            ),
-                                            rgb(bg),
-                                        ));
-                                        if let Some((_, lit)) = hits.iter().find(|(m, _)| m.contains(&cell.point)) {
-                                            window.paint_quad(fill(
-                                                Bounds::new(
-                                                    origin,
-                                                    size(
-                                                        px(s.cell_width * if wide { 2. } else { 1. }),
-                                                        px(HEIGHT),
-                                                    ),
-                                                ),
-                                                if *lit { current_tint } else { hit_tint },
-                                            ));
+                                        // The grid's own background is already there.
+                                        if bg != colors.background {
+                                            extend_run(&mut backgrounds, row, col, end, bg);
                                         }
-                                        if cell
-                                            .flags
-                                            .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
+                                        if let Some(&(_, _, lit)) =
+                                            hits[row as usize].iter().find(|(from, to, _)| (*from..=*to).contains(&col))
                                         {
+                                            extend_run(&mut tints, row, col, end, lit);
+                                        }
+                                        if cell.flags.contains(Flags::HIDDEN) {
                                             continue;
                                         }
                                         // Block elements are drawn, not typeset: fonts
                                         // often lack them, and glyphs leave seams between
                                         // rows that break QR codes and bar art.
-                                        if let Some((rects, alpha)) = block_element(cell.c) {
-                                            let cell_w = s.cell_width;
-                                            let mut color = rgb(fg);
-                                            color.a *= alpha;
-                                            for (x0, y0, x1, y1) in rects {
-                                                let left = (f32::from(origin.x) + x0 * cell_w).round();
-                                                let right = (f32::from(origin.x) + x1 * cell_w).round();
-                                                let top = (f32::from(origin.y) + y0 * HEIGHT).round();
-                                                let bottom = (f32::from(origin.y) + y1 * HEIGHT).round();
-                                                window.paint_quad(fill(
-                                                    Bounds::new(
-                                                        point(px(left), px(top)),
-                                                        size(px(right - left), px(bottom - top)),
-                                                    ),
-                                                    color,
-                                                ));
-                                            }
+                                        if block_element(cell.c).is_some() {
+                                            blocks.push((at(row, col), cell.c, fg));
                                             continue;
                                         }
+                                        let underline = cell.flags.intersects(Flags::ALL_UNDERLINES)
+                                            || s.link.as_ref().is_some_and(|(span, _)| span.contains(&cell.point));
+                                        let style = SpanStyle {
+                                            fg,
+                                            bold: cell.flags.contains(Flags::BOLD),
+                                            italic: cell.flags.contains(Flags::ITALIC),
+                                            underline,
+                                        };
+                                        let zerowidth = cell.zerowidth().filter(|z| !z.is_empty());
+                                        // Plain ASCII keeps to the grid when shaped as one
+                                        // line in the monospace font; anything else (wide,
+                                        // combining, fallback fonts) is set at its own cell.
+                                        let joins = !wide
+                                            && zerowidth.is_none()
+                                            && (cell.c.is_ascii_graphic() || cell.c == ' ');
+                                        if joins {
+                                            if let Some(last) = texts
+                                                .last_mut()
+                                                .filter(|t| t.joins && t.row == row && t.end == col && t.style == style)
+                                            {
+                                                last.text.push(cell.c);
+                                                last.end = end;
+                                                continue;
+                                            }
+                                            // Nothing to see in a plain blank starting a span.
+                                            if cell.c == ' ' && !underline {
+                                                continue;
+                                            }
+                                        }
                                         let mut text = cell.c.to_string();
-                                        if let Some(chars) = cell.zerowidth() {
+                                        if let Some(chars) = zerowidth {
                                             text.extend(chars);
                                         }
+                                        texts.push(TextSpan { row, col, end, text, style, joins });
+                                    }
+                                    for (row, col, end, bg) in backgrounds {
+                                        window.paint_quad(fill(
+                                            Bounds::new(at(row, col), size(px((end - col) as f32 * cell_w), px(HEIGHT))),
+                                            rgb(bg),
+                                        ));
+                                    }
+                                    for (row, col, end, lit) in tints {
+                                        window.paint_quad(fill(
+                                            Bounds::new(at(row, col), size(px((end - col) as f32 * cell_w), px(HEIGHT))),
+                                            if lit { current_tint } else { hit_tint },
+                                        ));
+                                    }
+                                    for (origin, c, fg) in blocks {
+                                        let Some((rects, alpha)) = block_element(c) else { continue };
+                                        let mut color = rgb(fg);
+                                        color.a *= alpha;
+                                        for (x0, y0, x1, y1) in rects {
+                                            let left = (f32::from(origin.x) + x0 * cell_w).round();
+                                            let right = (f32::from(origin.x) + x1 * cell_w).round();
+                                            let top = (f32::from(origin.y) + y0 * HEIGHT).round();
+                                            let bottom = (f32::from(origin.y) + y1 * HEIGHT).round();
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    point(px(left), px(top)),
+                                                    size(px(right - left), px(bottom - top)),
+                                                ),
+                                                color,
+                                            ));
+                                        }
+                                    }
+                                    for TextSpan { row, col, mut text, style, .. } in texts {
+                                        // Trailing blanks of a plain span draw nothing.
+                                        if !style.underline {
+                                            text.truncate(text.trim_end_matches(' ').len());
+                                        }
+                                        if text.is_empty() {
+                                            continue;
+                                        }
                                         let mut font = crate::theme::mono_font();
-                                        if cell.flags.contains(Flags::BOLD) {
+                                        if style.bold {
                                             font.weight = FontWeight::BOLD;
                                         }
-                                        if cell.flags.contains(Flags::ITALIC) {
+                                        if style.italic {
                                             font.style = FontStyle::Italic;
                                         }
                                         let run = TextRun {
                                             len: text.len(),
                                             font,
-                                            color: rgb(fg).into(),
+                                            color: rgb(style.fg).into(),
                                             background_color: None,
-                                            underline: (cell.flags.intersects(Flags::ALL_UNDERLINES)
-                                                || s.link.as_ref().is_some_and(|(span, _)| span.contains(&cell.point)))
-                                                .then_some(UnderlineStyle {
-                                                    thickness: px(1.),
-                                                    color: Some(rgb(fg).into()),
-                                                    wavy: false,
-                                                }),
+                                            underline: style.underline.then_some(UnderlineStyle {
+                                                thickness: px(1.),
+                                                color: Some(rgb(style.fg).into()),
+                                                wavy: false,
+                                            }),
                                             strikethrough: None,
                                         };
                                         let line = window.text_system().shape_line(
@@ -1123,7 +1198,7 @@ impl Render for TerminalView {
                                             &[run],
                                             None,
                                         );
-                                        let _ = line.paint(origin, px(HEIGHT), window, cx);
+                                        let _ = line.paint(at(row, col), px(HEIGHT), window, cx);
                                     }
                                     if !s.marked.is_empty() && focus.is_focused(window) {
                                         let cursor = content.cursor.point;
@@ -1160,6 +1235,35 @@ impl Render for TerminalView {
                     .child(self.scrollbar(cx)),
             )
             .children(find_bar)
+    }
+}
+
+/// How a span of terminal text is set: cells join a span only when it matches.
+#[derive(Clone, Copy, PartialEq)]
+struct SpanStyle {
+    fg: u32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+/// Text painted as one shaped line on a row, from `col` up to (not including) `end`.
+struct TextSpan {
+    row: i32,
+    col: usize,
+    end: usize,
+    text: String,
+    style: SpanStyle,
+    /// Plain ASCII that following cells of the same style may join.
+    joins: bool,
+}
+
+/// Grow the last run along a row to `end` when `col` continues it with the
+/// same `what`, or start another.
+fn extend_run<T: PartialEq>(runs: &mut Vec<(i32, usize, usize, T)>, row: i32, col: usize, end: usize, what: T) {
+    match runs.last_mut() {
+        Some(last) if last.0 == row && last.2 == col && last.3 == what => last.2 = end,
+        _ => runs.push((row, col, end, what)),
     }
 }
 
