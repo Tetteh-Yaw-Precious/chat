@@ -137,8 +137,26 @@ pub fn which(command: &str, path: Option<&str>) -> Option<PathBuf> {
 }
 
 /// A rustup proxy stands in for components that may not be installed: it's on
-/// PATH, but running it fails. Ask it before believing it.
+/// PATH, but running it fails. Ask it before believing it. The answer is kept
+/// for a while: menus that ask are rebuilt every few seconds on the UI thread,
+/// and asking runs `rustup`.
 pub fn proxy_missing(found: &Path) -> bool {
+    use std::{collections::HashMap, sync::Mutex, time::{Duration, Instant}};
+    const FRESH: Duration = Duration::from_secs(30);
+    static SEEN: Mutex<Option<HashMap<PathBuf, (Instant, bool)>>> = Mutex::new(None);
+    if let Some((at, missing)) = SEEN.lock().ok().and_then(|s| s.as_ref()?.get(found).copied())
+        && at.elapsed() < FRESH
+    {
+        return missing;
+    }
+    let missing = ask_proxy(found);
+    if let Ok(mut seen) = SEEN.lock() {
+        seen.get_or_insert_default().insert(found.to_path_buf(), (Instant::now(), missing));
+    }
+    missing
+}
+
+fn ask_proxy(found: &Path) -> bool {
     let Ok(real) = std::fs::canonicalize(found) else { return false };
     if real.file_name().is_none_or(|n| n != "rustup") {
         return false;
