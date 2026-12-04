@@ -135,7 +135,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
         TabKind::GitOutput(_) => Glyph::Branch.into(),
         TabKind::Browser(_) => Glyph::Globe.into(),
         TabKind::Commits(_) => Glyph::Graph.into(),
-        TabKind::Subagent(_) => IconName::Bot.into(),
+        TabKind::Subagent(_) => Glyph::Subagent.into(),
     }
 }
 
@@ -845,7 +845,7 @@ impl Workspace {
                         .child(self.remote_button(cx))
                         .child(div().mx(px(6.)).h(px(1.)).bg(rgb(colors.border)))
                         .child(
-                            rail_button(colors, "open-prefs", IconName::Settings, false, 0, Some("Settings · ⌘ ,"), Cap::Bottom)
+                            rail_button(colors, "open-prefs", Glyph::Settings, false, 0, Some("Settings · ⌘ ,"), Cap::Bottom)
                                 .on_click(cx.listener(|s, _, w, cx| s.open_prefs(&OpenPreferences, w, cx))),
                         ),
                 ),

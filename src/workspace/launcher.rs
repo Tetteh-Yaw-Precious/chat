@@ -69,7 +69,7 @@ fn commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
         ("Close Tab", IconName::Close.into(), Box::new(CloseTab)),
         ("Go Back", IconName::ArrowLeft.into(), Box::new(GoBack)),
         ("Go Forward", IconName::ArrowRight.into(), Box::new(GoForward)),
-        ("Preferences", IconName::Settings.into(), Box::new(OpenPreferences)),
+        ("Preferences", crate::icons::Glyph::Settings.into(), Box::new(OpenPreferences)),
         ("Quit", IconName::Close.into(), Box::new(Quit)),
     ]
 }

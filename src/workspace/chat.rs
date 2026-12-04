@@ -267,8 +267,8 @@ pub(super) fn subagent_mark(colors: Palette, status: Status) -> AnyElement {
     match status {
         Status::Running => spinner(colors).into_any_element(),
         Status::Failed => icon(IconName::CircleX).size(px(13.)).text_color(rgb(colors.red)).into_any_element(),
-        Status::Done => icon(IconName::Bot).size(px(13.)).text_color(rgb(colors.blue)).into_any_element(),
-        Status::Pending => icon(IconName::Bot).size(px(13.)).text_color(rgb(colors.quiet)).into_any_element(),
+        Status::Done => icon(Glyph::Subagent).size(px(13.)).text_color(rgb(colors.blue)).into_any_element(),
+        Status::Pending => icon(Glyph::Subagent).size(px(13.)).text_color(rgb(colors.quiet)).into_any_element(),
     }
 }
 
@@ -1016,7 +1016,7 @@ impl Workspace {
         let colors = palette(cx);
         let found = self.current_thread().and_then(|t| crate::model::find_subagent(&t.blocks, id).map(|tool| (t, tool)));
         let Some((thread, tool)) = found else {
-            return empty(colors, IconName::Bot, "Subagent not found", "It belongs to another thread, or that thread is gone.").into_any_element();
+            return empty(colors, Glyph::Subagent, "Subagent not found", "It belongs to another thread, or that thread is gone.").into_any_element();
         };
         let Some(sub) = tool.subagent.as_ref() else { unreachable!() };
         let scope = subagent_scope(thread.id, id);

@@ -69,13 +69,17 @@ pub enum Glyph {
     /// A web app's prototype.
     Laptop,
     FolderTree,
+    /// A subagent: a robot at its laptop, at work on what it was handed.
+    Subagent,
+    /// Settings: a wheel with spokes and teeth.
+    Settings,
 }
 
 const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 53] = [
+    pub const ALL: [Glyph; 55] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
@@ -129,6 +133,8 @@ impl Glyph {
         Self::Crosshair,
         Self::Laptop,
         Self::FolderTree,
+        Self::Subagent,
+        Self::Settings,
     ];
     fn file(self) -> &'static str {
         match self {
@@ -185,6 +191,8 @@ impl Glyph {
             Self::Crosshair => "crosshair.svg",
             Self::Laptop => "laptop.svg",
             Self::FolderTree => "folder-tree.svg",
+            Self::Subagent => "subagent.svg",
+            Self::Settings => "settings.svg",
         }
     }
 }
@@ -205,6 +213,12 @@ fn svg(file: &str) -> Option<&'static str> {
         }
         "git-branch.svg" => {
             r#"<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>"#
+        }
+        "settings.svg" => {
+            r#"<circle cx="12" cy="12" r="7.333"/><path d="M8.333 5.649L12 12"/><path d="M8.333 18.352L12 12"/><path d="M19.333 12L12 12"/><path d="M12 2.333L12 4.667"/><path d="M3.628 7.167L5.649 8.333"/><path d="M2.333 12L4.667 12"/><path d="M21.667 12L19.333 12"/><path d="M3.628 16.833L5.649 15.667"/><path d="M12 21.667L12 19.333"/><path d="M16.833 20.372L15.667 18.351"/><path d="M7.167 20.372L8.333 18.351"/><path d="M20.372 16.833L18.351 15.667"/><path d="M20.372 7.167L18.351 8.333"/><path d="M16.833 3.628L15.667 5.649"/><path d="M7.167 3.628L8.333 5.649"/>"#
+        }
+        "subagent.svg" => {
+            r#"<rect x="5" y="3.2" width="10.5" height="7.8" rx="2.6"/><path d="M3.6 7.5H5"/><path d="M15.5 7.5h1.4"/><path d="M8.6 8h.01"/><path d="M12.4 8h.01"/><path d="M3 18c1.5-2.5 4-4 7.3-4"/><path d="M7.5 20.5h11.1l1.7-5.2h-6.6L12 20.5"/>"#
         }
         "git-fork.svg" => {
             r#"<circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/>"#

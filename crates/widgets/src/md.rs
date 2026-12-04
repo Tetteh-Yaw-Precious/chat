@@ -801,6 +801,7 @@ pub fn render(
     on_link: Option<OnLink>,
 ) -> AnyElement {
     let cx = Ctx { id, next: Cell::new(0), colors, mono, mono_size, breaks, select, segment: Cell::new(0), on_link };
+    let text = &*fence_markup(text);
     match markdown::to_mdast(text, &markdown::ParseOptions::gfm()) {
         Ok(Node::Root(root)) => col()
             .w_full()
@@ -810,6 +811,86 @@ pub fn render(
             .into_any_element(),
         _ => div().text_size(px(crate::theme::ui_size())).child(text.to_string()).into_any_element(),
     }
+}
+
+/// HTML that agents write for layout (`<details>`, `<kbd>`, `<br>`…), whose
+/// text reads fine once its tags are gone. Other markup is left to
+/// [`fence_markup`].
+const PROSE_TAGS: &[&str] = &[
+    "a", "abbr", "audio", "b", "blockquote", "br", "center", "code", "dd", "del", "details", "div", "dl", "dt", "em", "h1", "h2", "h3", "h4", "h5",
+    "h6", "hr", "i", "img", "ins", "kbd", "li", "mark", "ol", "p", "picture", "pre", "s", "small", "source", "span", "strong", "sub", "summary",
+    "sup", "table", "tbody", "td", "th", "thead", "tr", "u", "ul", "video",
+];
+
+/// `text` with raw markup that starts a line (an SVG, an XML document, a
+/// plist) fenced as code, through its root element's end. Markdown would read
+/// it as HTML and drop the tags, which for such markup is nearly all of it,
+/// leaving only the line breaks between them: a pasted icon would show as a
+/// blank gap.
+fn fence_markup(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('<') {
+        return text.into();
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut fence: Option<&str> = None;
+    let mut changed = false;
+    let mut pos = 0;
+    while pos < text.len() {
+        let line_end = text[pos..].find('\n').map_or(text.len(), |n| pos + n + 1);
+        let trimmed = text[pos..line_end].trim_start();
+        // Leave markup already inside code fences alone.
+        if let Some(open) = fence {
+            if trimmed.starts_with(open) {
+                fence = None;
+            }
+        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = Some(&trimmed[..3]);
+        } else if let Some(end) = markup_end(text, &lower, line_end - trimmed.len()) {
+            out.push_str("\n```html\n");
+            out.push_str(&text[pos..end]);
+            out.push_str("\n```\n");
+            let next = text[end..].find('\n').map_or(text.len(), |n| end + n + 1);
+            let rest = text[end..next].trim();
+            if !rest.is_empty() {
+                out.push_str(rest);
+                out.push('\n');
+            }
+            changed = true;
+            pos = next;
+            continue;
+        }
+        out.push_str(&text[pos..line_end]);
+        pos = line_end;
+    }
+    if changed { out.into() } else { text.into() }
+}
+
+/// Where markup starting at `at` ends: after its root element's closing tag,
+/// or its opening tag if that closes itself. `None` when `at` doesn't start
+/// markup, starts prose HTML, or the root never closes. A leading `<?xml …?>`,
+/// `<!DOCTYPE …>` or comment belongs to the markup.
+fn markup_end(text: &str, lower: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(at) != Some(&b'<') || !bytes.get(at + 1).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'?' || *b == b'!') {
+        return None;
+    }
+    // The root: the first element opened from here on.
+    let mut open = at;
+    while bytes.get(open + 1).is_some_and(|b| !b.is_ascii_alphabetic()) {
+        open += 1 + text[open + 1..].find('<')?;
+    }
+    let name_end = text[open + 1..].find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))).map_or(text.len(), |n| open + 1 + n);
+    let name = &lower[open + 1..name_end];
+    if PROSE_TAGS.contains(&name) {
+        return None;
+    }
+    let tag_end = name_end + text[name_end..].find('>')? + 1;
+    if text[..tag_end - 1].ends_with('/') {
+        return Some(tag_end);
+    }
+    let close = format!("</{name}>");
+    Some(tag_end + lower[tag_end..].find(&close)? + close.len())
 }
 
 /// Every file a message points at, as written: image and link targets, the
@@ -915,7 +996,22 @@ pub fn read_message(src: &str) -> (String, usize, Vec<crate::mention::Comment>) 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
-    use super::{Breaks, Inline, Node, Style, mentioned_paths, path_spans, strip_tags};
+    use super::{Breaks, Inline, Node, Style, fence_markup, mentioned_paths, path_spans, strip_tags};
+    #[test]
+    fn pasted_markup_shows_as_code() {
+        let svg = "switch to\n<svg viewBox=\"0 0 18 18\">\n  <line x1=\"1\"></line>\n</svg> thanks\n\n```\n<svg></svg>\n```";
+        assert_eq!(
+            fence_markup(svg),
+            "switch to\n\n```html\n<svg viewBox=\"0 0 18 18\">\n  <line x1=\"1\"></line>\n</svg>\n```\nthanks\n\n```\n<svg></svg>\n```"
+        );
+        let plist = "<?xml version=\"1.0\"?>\n<!DOCTYPE plist>\n<plist><dict><key>a</key></dict></plist>\nok";
+        assert_eq!(fence_markup(plist), format!("\n```html\n{}\n```\nok", &plist[..plist.len() - 3]));
+        assert_eq!(fence_markup("<path d=\"M0 0\"/>"), "\n```html\n<path d=\"M0 0\"/>\n```\n");
+        // Prose HTML, unclosed tags and plain text pass through.
+        for text in ["<details>\n<summary>More</summary>\nhi\n</details>", "<b>bold</b> text", "<svg unclosed", "a < b", "no markup"] {
+            assert_eq!(fence_markup(text), text);
+        }
+    }
     #[test]
     fn finds_every_mentioned_path() {
         let text = "Recorded `out/demo.mp4` and ![shot](/tmp/a.png).\n\nSee [the clip](./clips/b.webm), and [x](<chip:file|@shots/c.png>). Twice: out/demo.mp4";
