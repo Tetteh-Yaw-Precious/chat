@@ -105,8 +105,10 @@ fn main() {
     app.run(move |cx| {
         gpui_component::init(cx);
         theme::init(cx);
-        workspace::init_terminal_keys(cx);
         cx.bind_keys(key_bindings());
+        // After the app's keys: a context-free binding ties with the deepest
+        // context, and the later one wins, so the terminal's ⌘ F must come last.
+        workspace::init_terminal_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_app_quit(|_| async { worktree_tool::cleanup() }).detach();
         cx.set_menus(vec![
@@ -225,4 +227,3 @@ mod open_url_tests {
         assert_eq!(super::file_path("file://localhost/tmp/x%C3%A9.txt"), Some("/tmp/xé.txt".into()));
         assert_eq!(super::file_path("https://example.com/x"), None);
     }
-}

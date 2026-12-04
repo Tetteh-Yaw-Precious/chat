@@ -16,18 +16,61 @@ use alacritty_terminal::{
     vte::ansi::{Color, CursorShape, NamedColor},
 };
 use futures::channel::mpsc::{UnboundedSender, unbounded};
+use gpui_component::{IconName, Sizable, input::{Input, InputState}};
 use std::sync::Arc;
+use super::ui::{icon, icon_button, row};
 
 const HEIGHT: f32 = 20.;
 /// What reads as a URL in plain output; programs can also mark links themselves (OSC 8).
 const URL: &str = r#"(https?://|file://|mailto:|ftp://|ssh://|git://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{}\^`]+"#;
-actions!(terminal, [SendTab, SendBackTab]);
+actions!(
+    terminal,
+    [SendTab, SendBackTab, FindInTerminal, TerminalFindNext, TerminalFindPrevious, CloseTerminalFind]
+);
 
 pub fn init_terminal_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", SendTab, Some("Terminal")),
         KeyBinding::new("shift-tab", SendBackTab, Some("Terminal")),
+        // Find in the scrollback: these win over the thread's ⌘ F while a terminal has focus.
+        KeyBinding::new("cmd-f", FindInTerminal, Some("Terminal")),
+        KeyBinding::new("cmd-f", FindInTerminal, Some("TerminalFind > Input")),
+        KeyBinding::new("cmd-g", TerminalFindNext, Some("Terminal")),
+        KeyBinding::new("cmd-shift-g", TerminalFindPrevious, Some("Terminal")),
+        KeyBinding::new("cmd-g", TerminalFindNext, Some("TerminalFind > Input")),
+        KeyBinding::new("cmd-shift-g", TerminalFindPrevious, Some("TerminalFind > Input")),
+        KeyBinding::new("enter", TerminalFindNext, Some("TerminalFind > Input")),
+        KeyBinding::new("shift-enter", TerminalFindPrevious, Some("TerminalFind > Input")),
+        KeyBinding::new("escape", CloseTerminalFind, Some("TerminalFind > Input")),
     ]);
+}
+
+/// The find bar over a terminal: what it holds, and where that's found in
+/// the scrollback, top to bottom.
+struct Find {
+    input: Entity<InputState>,
+    open: bool,
+    /// The text `regex` was built from.
+    needle: String,
+    regex: Option<RegexSearch>,
+    matches: Vec<Match>,
+    /// Which of `matches` is lit and stepped from.
+    current: Option<usize>,
+    /// Output arrived since `matches` was found.
+    stale: bool,
+    _changes: Subscription,
+}
+
+/// `text` as a regex that matches it literally.
+fn literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -88,6 +131,7 @@ pub(super) struct TerminalView {
     /// The link under the pointer while ⌘ is held: its cells and where it goes.
     link: Option<(Match, String)>,
     pub(super) request_focus: bool,
+    find: Option<Find>,
     _events: Task<()>,
 }
 impl Drop for TerminalView {
@@ -160,6 +204,9 @@ impl TerminalView {
                                 }
                                 _ => {}
                             }
+                            if let Some(find) = s.find.as_mut().filter(|f| f.open) {
+                                find.stale = true;
+                            }
                             cx.notify();
                         })
                         .is_err()
@@ -186,6 +233,7 @@ impl TerminalView {
                 pointer: None,
                 link: None,
                 request_focus: true,
+                find: None,
                 _events: events,
             }
         }))
@@ -200,6 +248,12 @@ impl TerminalView {
     #[cfg(test)]
     pub(super) fn has_selection(&self) -> bool {
         self.term.lock().selection.is_some()
+    }
+
+    /// With the find bar open: the lit match and how many there are.
+    #[cfg(test)]
+    pub(super) fn find_state(&self) -> Option<(Option<usize>, usize)> {
+        self.find.as_ref().filter(|f| f.open).map(|f| (f.current, f.matches.len()))
     }
 
     #[cfg(test)]
@@ -443,6 +497,172 @@ fn offset_for(top: f32, track: f32, height: f32, history: usize) -> usize {
 }
 
 impl TerminalView {
+    // ── Find ────────────────────────────────────────────────────────────────
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in terminal"));
+            let changes = cx.subscribe(&input, |s, _, e: &gpui_component::input::InputEvent, cx| {
+                if let gpui_component::input::InputEvent::Change = e {
+                    s.refresh_find(true, cx);
+                }
+            });
+            self.find = Some(Find {
+                input,
+                open: false,
+                needle: String::new(),
+                regex: None,
+                matches: Vec::new(),
+                current: None,
+                stale: false,
+                _changes: changes,
+            });
+        }
+        let Some(find) = self.find.as_mut() else { return };
+        find.open = true;
+        find.input.update(cx, |s, cx| s.focus(window, cx));
+        window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
+        self.refresh_find(true, cx);
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(find) = self.find.as_mut() {
+            find.open = false;
+            find.matches.clear();
+            find.current = None;
+        }
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    /// Find what the bar holds again. When `pick`, light the last match at or
+    /// above the bottom of the view, the most recent output there is to see;
+    /// otherwise keep the one that's lit.
+    fn refresh_find(&mut self, pick: bool, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_mut().filter(|f| f.open) else { return };
+        find.stale = false;
+        let needle = find.input.read(cx).value().to_string();
+        if needle != find.needle || find.regex.is_none() {
+            find.regex = (!needle.is_empty()).then(|| RegexSearch::new(&literal(&needle)).ok()).flatten();
+            find.needle = needle;
+        }
+        let Some(regex) = find.regex.as_mut() else {
+            find.matches.clear();
+            find.current = None;
+            cx.notify();
+            return;
+        };
+        let term = self.term.lock();
+        let start = CellPoint::new(term.topmost_line(), Column(0));
+        let end = CellPoint::new(term.bottommost_line(), term.last_column());
+        find.matches = RegexIter::new(start, end, Direction::Right, &term, regex).collect();
+        let n = find.matches.len();
+        find.current = if n == 0 {
+            None
+        } else if pick {
+            let bottom = Line(term.screen_lines() as i32 - 1 - term.grid().display_offset() as i32);
+            Some(find.matches.iter().rposition(|m| m.start().line <= bottom).unwrap_or(n - 1))
+        } else {
+            Some(find.current.unwrap_or(n - 1).min(n - 1))
+        };
+        drop(term);
+        if pick {
+            self.reveal_match();
+        }
+        cx.notify();
+    }
+
+    /// Step to the next match down (or up), wrapping at the ends.
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.find.as_ref().is_some_and(|f| f.stale) {
+            self.refresh_find(false, cx);
+        }
+        let Some(find) = self.find.as_mut().filter(|f| f.open) else { return };
+        let n = find.matches.len();
+        if n == 0 {
+            return;
+        }
+        find.current = Some(match (find.current, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        });
+        self.reveal_match();
+        cx.notify();
+    }
+
+    /// Scroll the lit match into view, a third of the way down, if it's out of it.
+    fn reveal_match(&mut self) {
+        let Some(m) = self.find.as_ref().and_then(|f| f.matches.get(f.current?)).cloned() else { return };
+        let mut term = self.term.lock();
+        let rows = term.screen_lines() as i32;
+        let offset = term.grid().display_offset() as i32;
+        let (top, bottom) = (-offset, rows - 1 - offset);
+        if m.start().line.0 >= top && m.end().line.0 <= bottom {
+            return;
+        }
+        let target = (rows / 3 - m.start().line.0).clamp(0, term.grid().history_size() as i32);
+        term.scroll_display(Scroll::Delta(target - offset));
+    }
+
+    /// The bar floating over the terminal's top corner.
+    fn find_bar(&self, colors: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let find = self.find.as_ref().filter(|f| f.open)?;
+        let count = match (find.current, find.matches.len()) {
+            _ if find.regex.is_none() => String::new(),
+            (_, 0) => "No matches".into(),
+            (Some(i), n) => format!("{} of {n}", i + 1),
+            (None, n) => format!("{n} found"),
+        };
+        Some(
+            row()
+                .id("terminal-find")
+                .key_context("TerminalFind")
+                .absolute()
+                .top_2()
+                .right(px(18.))
+                .w(px(340.))
+                .h(px(34.))
+                .pl(px(6.))
+                .pr_1()
+                .gap(px(2.))
+                .bg(rgb(colors.popover))
+                .border_1()
+                .border_color(rgb(colors.popover_border))
+                .rounded(px(8.))
+                .shadow_md()
+                .occlude()
+                .child(
+                    Input::new(&find.input)
+                        .flex_1()
+                        .small()
+                        .appearance(false)
+                        .prefix(icon(IconName::Search).text_color(rgb(colors.muted))),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1()
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_color(rgb(colors.quiet))
+                        .child(count),
+                )
+                .child(
+                    icon_button("terminal-find-previous", IconName::ChevronUp, "Previous match · ⇧ ↵")
+                        .on_click(cx.listener(|s, _, _, cx| s.find_step(false, cx))),
+                )
+                .child(
+                    icon_button("terminal-find-next", IconName::ChevronDown, "Next match · ↵")
+                        .on_click(cx.listener(|s, _, _, cx| s.find_step(true, cx))),
+                )
+                .child(
+                    icon_button("terminal-find-close", IconName::Close, "Close · esc")
+                        .on_click(cx.listener(|s, _, window, cx| s.close_find(window, cx))),
+                ),
+        )
+    }
+
     /// Stretch the selection to the pointer; past the top or bottom edge,
     /// keep scrolling that way until it comes back or the button is let go.
     fn drag_select(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -600,14 +820,27 @@ impl Render for TerminalView {
             self.focus.focus(window);
             self.request_focus = false;
         }
+        if self.find.as_ref().is_some_and(|f| f.open && f.stale) {
+            self.refresh_find(false, cx);
+        }
         let colors = palette(cx);
         let entity = cx.entity();
         let painter = entity.clone();
         let focus = self.focus.clone();
+        let find_bar = self.find_bar(colors, cx);
+        let (hit_tint, current_tint) = (
+            Hsla::from(rgb(colors.amber)).opacity(0.35),
+            Hsla::from(rgb(colors.amber)).opacity(0.75),
+        );
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|s, _: &FindInTerminal, window, cx| s.open_find(window, cx)))
+            .on_action(cx.listener(|s, _: &TerminalFindNext, _, cx| s.find_step(true, cx)))
+            .on_action(cx.listener(|s, _: &TerminalFindPrevious, _, cx| s.find_step(false, cx)))
+            .on_action(cx.listener(|s, _: &CloseTerminalFind, window, cx| s.close_find(window, cx)))
             .bg(rgb(colors.background))
             .text_color(rgb(colors.code))
             .when(self.exited, |view| {
@@ -755,6 +988,24 @@ impl Render for TerminalView {
                                 painter.update(cx, |s, cx| {
                                     let term = s.term.lock();
                                     let content = term.renderable_content();
+                                    // Matches on screen, and whether each is the lit one.
+                                    let (top, bottom) = (
+                                        Line(-(content.display_offset as i32)),
+                                        Line(s.size.rows as i32 - 1 - content.display_offset as i32),
+                                    );
+                                    let hits: Vec<(Match, bool)> = s
+                                        .find
+                                        .as_ref()
+                                        .filter(|f| f.open)
+                                        .map(|f| {
+                                            f.matches
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, m)| m.end().line >= top && m.start().line <= bottom)
+                                                .map(|(i, m)| (m.clone(), Some(i) == f.current))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
                                     for cell in content.display_iter {
                                         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                                             continue;
@@ -799,6 +1050,18 @@ impl Render for TerminalView {
                                             ),
                                             rgb(bg),
                                         ));
+                                        if let Some((_, lit)) = hits.iter().find(|(m, _)| m.contains(&cell.point)) {
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    origin,
+                                                    size(
+                                                        px(s.cell_width * if wide { 2. } else { 1. }),
+                                                        px(HEIGHT),
+                                                    ),
+                                                ),
+                                                if *lit { current_tint } else { hit_tint },
+                                            ));
+                                        }
                                         if cell
                                             .flags
                                             .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
@@ -894,6 +1157,7 @@ impl Render for TerminalView {
                     )
                     .child(self.scrollbar(cx)),
             )
+            .children(find_bar)
     }
 }
 
@@ -1063,6 +1327,33 @@ mod tests {
         term.resize(GridSize { rows: 6, cols: 40 });
         assert_eq!(term.columns(), 40);
         assert_eq!(term.screen_lines(), 6);
+    }
+
+    #[::core::prelude::v1::test]
+    fn find_matches_text_literally_through_the_scrollback() {
+        let mut term = Term::new(
+            Config { scrolling_history: 100, ..Config::default() },
+            &GridSize { rows: 3, cols: 20 },
+            VoidListener,
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"cost $1.50\r\nError one\r\nok\r\nerror two\r\nlast");
+        let find = |term: &Term<VoidListener>, needle: &str| {
+            let mut regex = RegexSearch::new(&literal(needle)).unwrap();
+            let start = CellPoint::new(term.topmost_line(), Column(0));
+            let end = CellPoint::new(term.bottommost_line(), term.last_column());
+            RegexIter::new(start, end, Direction::Right, term, &mut regex).collect::<Vec<_>>()
+        };
+        // Lowercase finds either case, including lines scrolled into history.
+        let errors = find(&term, "error");
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].start().line < Line(0));
+        assert!(errors[0].start() < errors[1].start());
+        // Uppercase narrows it to that case.
+        assert_eq!(find(&term, "Error").len(), 1);
+        // Regex characters are just text.
+        assert_eq!(find(&term, "$1.50").len(), 1);
+        assert_eq!(find(&term, "1.5.").len(), 0);
     }
 
     #[::core::prelude::v1::test]

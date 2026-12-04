@@ -71,6 +71,7 @@ fn boot<'a>(cx: &'a mut TestAppContext, config: &Path) -> Driver<'a> {
         gpui_component::init(cx);
         crate::theme::init(cx);
         cx.bind_keys(crate::key_bindings());
+        super::init_terminal_keys(cx);
     });
     let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
     let made = slot.clone();
@@ -730,6 +731,38 @@ fn scrolls_the_terminal_with_its_bar(cx: &mut TestAppContext) {
     });
     d.settle();
     assert_eq!(state(&mut d).0, 0, "the wheel goes back to the bottom");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// ⌘ F over a terminal finds in its output, not in the thread; ↵ steps
+/// through the matches and esc puts focus back in the shell.
+#[gpui::test]
+fn finds_in_the_terminal(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let cwd = project.clone();
+    d.act(move |s, cx| s.open(TabKind::Terminal(cwd), cx));
+    let term = d.read(|s| match s.terminals.values().next() {
+        Some(Ok(t)) => t.clone(),
+        _ => panic!("no terminal"),
+    });
+    d.cx.update(|_, cx| term.update(cx, |t, cx| t.type_text("printf 'needle\\nhay\\nneedle\\n'\n", cx)));
+    d.settle();
+    d.keys("cmd-f");
+    d.settle();
+    assert!(!d.read(|s| s.thread_find_open), "⌘ F in the terminal opened the thread's find");
+    assert!(d.cx.update(|_, cx| term.read(cx).find_state().is_some()), "the terminal's find didn't open");
+    d.keys("n e e d l e");
+    // The command line echoes it too: wait for the output's two.
+    d.wait("matches", 30, |d| d.cx.update(|_, cx| term.read(cx).find_state().is_some_and(|(_, n)| n >= 3)));
+    let at = d.cx.update(|_, cx| term.read(cx).find_state()).unwrap().0;
+    d.keys("enter");
+    d.settle();
+    assert_ne!(d.cx.update(|_, cx| term.read(cx).find_state()).unwrap().0, at, "↵ stepped to another match");
+    d.keys("escape");
+    d.settle();
+    assert!(d.cx.update(|_, cx| term.read(cx).find_state().is_none()), "esc closed it");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 

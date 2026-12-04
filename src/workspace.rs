@@ -1838,6 +1838,13 @@ impl Workspace {
         }
         self.active = match self.tabs.iter().position(|t| t.kind == kind) {
             Some(i) => i,
+            // A terminal starts pinned, at the end of the fixed run after the chat.
+            None if matches!(kind, TabKind::Terminal(_)) => {
+                let at = self.tabs.iter().take_while(|t| t.fixed()).count();
+                self.tabs.insert(at, Tab { id: self.next_tab, kind, pinned: true });
+                self.next_tab += 1;
+                at
+            }
             None => {
                 self.tabs.push(Tab { id: self.next_tab, kind, pinned: false });
                 self.next_tab += 1;
