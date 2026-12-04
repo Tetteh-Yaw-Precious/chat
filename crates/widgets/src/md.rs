@@ -29,6 +29,9 @@ struct Ctx {
     select: Option<(super::select::Shared, usize)>,
     segment: Cell<usize>,
     on_link: Option<OnLink>,
+    /// Where the text ends, when it ends inside an unclosed code fence: the
+    /// code block reaching it is still streaming in.
+    open_fence_end: Option<usize>,
 }
 
 /// What clicking a link does; without one, only web and mail links open.
@@ -652,7 +655,14 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
             let copy_id = cx.id("copy");
             let copied = recently_copied(&copy_id);
             // Fenced blocks that name a language get its colours.
-            let styles = c.lang.as_deref().and_then(|lang| super::syntax::cached(lang, &c.value));
+            let streaming = cx.open_fence_end.is_some_and(|end| c.position.as_ref().is_some_and(|p| p.end.offset >= end));
+            let styles = c.lang.as_deref().and_then(|lang| {
+                if streaming {
+                    super::syntax::streaming(&format!("{}/{lang}", cx.id), lang, &c.value)
+                } else {
+                    super::syntax::cached(lang, &c.value)
+                }
+            });
             let lines = super::syntax::lines(&c.value);
             div()
                 .relative()
@@ -800,17 +810,79 @@ pub fn render(
     select: Option<(super::select::Shared, usize)>,
     on_link: Option<OnLink>,
 ) -> AnyElement {
-    let cx = Ctx { id, next: Cell::new(0), colors, mono, mono_size, breaks, select, segment: Cell::new(0), on_link };
-    let text = &*fence_markup(text);
-    match markdown::to_mdast(text, &markdown::ParseOptions::gfm()) {
-        Ok(Node::Root(root)) => col()
+    let parsed = parse(text);
+    let open_fence_end = parsed.open_fence.then_some(parsed.text.len());
+    let cx = Ctx { id, next: Cell::new(0), colors, mono, mono_size, breaks, select, segment: Cell::new(0), on_link, open_fence_end };
+    match &parsed.root {
+        Some(Node::Root(root)) => col()
             .w_full()
             .gap(px(10.))
             .text_size(px(crate::theme::ui_size()))
             .children(blocks(&root.children, &cx))
             .into_any_element(),
-        _ => div().text_size(px(crate::theme::ui_size())).child(text.to_string()).into_any_element(),
+        _ => div().text_size(px(crate::theme::ui_size())).child(parsed.text.clone()).into_any_element(),
     }
+}
+
+/// A text as parsed for drawing: what was parsed (after [`fence_markup`]), its
+/// tree, and whether it ends inside a code fence.
+struct Parsed {
+    text: SharedString,
+    root: Option<Node>,
+    open_fence: bool,
+}
+
+/// How many parsed texts each generation of the cache holds.
+const PARSED: usize = 512;
+
+/// `text` parsed, remembered across frames. Views are rebuilt on every frame
+/// and a transcript draws every block, so parsing each time made long threads
+/// slower with every message. Two generations: texts drawn recently survive
+/// when the newer one fills, so a long thread isn't all parsed again at once.
+fn parse(text: &str) -> std::rc::Rc<Parsed> {
+    use std::{cell::RefCell, collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, rc::Rc};
+    type Cache = (HashMap<u64, Rc<Parsed>>, HashMap<u64, Rc<Parsed>>);
+    thread_local!(static SEEN: RefCell<Cache> = RefCell::default());
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    let key = hasher.finish();
+    SEEN.with_borrow_mut(|(new, old)| {
+        if let Some(hit) = new.get(&key) {
+            return hit.clone();
+        }
+        let made = old.remove(&key).unwrap_or_else(|| {
+            let fenced = fence_markup(text);
+            Rc::new(Parsed {
+                root: markdown::to_mdast(&fenced, &markdown::ParseOptions::gfm()).ok(),
+                open_fence: ends_in_open_fence(&fenced),
+                text: SharedString::from(fenced.into_owned()),
+            })
+        });
+        if new.len() >= PARSED {
+            *old = std::mem::take(new);
+        }
+        new.insert(key, made.clone());
+        made
+    })
+}
+
+/// Whether `text` ends inside a fenced code block that hasn't been closed.
+fn ends_in_open_fence(text: &str) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let t = line.trim_start();
+        let Some(c) = t.chars().next().filter(|c| *c == '`' || *c == '~') else { continue };
+        let run = t.chars().take_while(|x| *x == c).count();
+        if run < 3 {
+            continue;
+        }
+        match open {
+            None => open = Some((c, run)),
+            Some((o, n)) if o == c && run >= n && t[run..].trim().is_empty() => open = None,
+            _ => {}
+        }
+    }
+    open.is_some()
 }
 
 /// HTML that agents write for layout (`<details>`, `<kbd>`, `<br>`…), whose
@@ -996,7 +1068,18 @@ pub fn read_message(src: &str) -> (String, usize, Vec<crate::mention::Comment>) 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
-    use super::{Breaks, Inline, Node, Style, fence_markup, mentioned_paths, path_spans, strip_tags};
+    use super::{Breaks, Inline, Node, Style, ends_in_open_fence, fence_markup, mentioned_paths, path_spans, strip_tags};
+    #[test]
+    fn open_fences() {
+        assert!(!ends_in_open_fence("plain"));
+        assert!(ends_in_open_fence("text\n```rust\nfn main"));
+        assert!(!ends_in_open_fence("```rust\nfn main() {}\n```\nafter"));
+        // A shorter or different fence doesn't close it.
+        assert!(ends_in_open_fence("````\n```\nstill code"));
+        assert!(ends_in_open_fence("~~~\n```\n"));
+        // A fence line with text after it is an opening, not a close.
+        assert!(ends_in_open_fence("```\na\n```js"));
+    }
     #[test]
     fn pasted_markup_shows_as_code() {
         let svg = "switch to\n<svg viewBox=\"0 0 18 18\">\n  <line x1=\"1\"></line>\n</svg> thanks\n\n```\n<svg></svg>\n```";

@@ -223,33 +223,86 @@ pub fn indent_guides<S: AsRef<str>>(lines: &[S]) -> (usize, Vec<u16>) {
     (unit, out)
 }
 
-/// How many highlighted texts to keep before starting over.
+/// How many highlighted texts each generation of the cache holds.
 const CACHE: usize = 256;
+
+type Seen = HashMap<u64, Option<Rc<Highlights>>>;
+/// Per streaming code block: its line count when last highlighted, and the result.
+type Streaming = HashMap<String, (usize, Option<Rc<Highlights>>)>;
+
+thread_local! {
+    /// Highlighted texts in two generations: when the newer fills it becomes
+    /// the older, so what was drawn recently survives instead of the whole
+    /// cache being dropped at once.
+    static SEEN: RefCell<(Seen, Seen)> = RefCell::default();
+    static STREAMING: RefCell<Streaming> = RefCell::default();
+}
+
+fn key(lang: &str, text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    // Ranges index the tab-expanded lines, so the width is part of the key.
+    (lang, tab_width(), text).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn remembered(key: u64) -> Option<Option<Rc<Highlights>>> {
+    SEEN.with_borrow_mut(|(new, old)| {
+        if let Some(hit) = new.get(&key) {
+            return Some(hit.clone());
+        }
+        let hit = old.remove(&key)?;
+        remember(new, old, key, hit.clone());
+        Some(hit)
+    })
+}
+
+fn remember(new: &mut Seen, old: &mut Seen, key: u64, made: Option<Rc<Highlights>>) {
+    if new.len() >= CACHE {
+        *old = std::mem::take(new);
+    }
+    new.insert(key, made);
+}
 
 /// Highlight a whole text by its `lines`, remembering the result. Views are
 /// rebuilt on every frame, and a code block or a diff side must not be parsed
 /// again each time. `None` when no grammar fits or the text is too large.
 pub fn cached(name: &str, text: &str) -> Option<Rc<Highlights>> {
-    thread_local! {
-        static SEEN: RefCell<HashMap<u64, Option<Rc<Highlights>>>> = RefCell::default();
-    }
     let lang = language(name)?;
-    let mut hasher = DefaultHasher::new();
-    // Ranges index the tab-expanded lines, so the width is part of the key.
-    (lang, tab_width(), text).hash(&mut hasher);
-    let key = hasher.finish();
-    SEEN.with_borrow_mut(|seen| {
-        if let Some(hit) = seen.get(&key) {
-            return hit.clone();
+    let key = key(lang, text);
+    if let Some(hit) = remembered(key) {
+        return hit;
+    }
+    let made = highlight(lang, &lines(text)).map(Rc::new);
+    SEEN.with_borrow_mut(|(new, old)| remember(new, old, key, made.clone()));
+    made
+}
+
+/// Highlight a code block that is still streaming in, known by `place`. Each
+/// chunk changes its text, and parsing it all again per chunk made long blocks
+/// stutter, so it is only highlighted again once it gains a line: the
+/// colours already worked out still fit the lines before, and the line being
+/// written shows plain until it's done. Once the fence closes the block is
+/// drawn through [`cached`] again, in full colour.
+pub fn streaming(place: &str, name: &str, text: &str) -> Option<Rc<Highlights>> {
+    let lang = language(name)?;
+    if let Some(hit) = remembered(key(lang, text)) {
+        return hit;
+    }
+    let count = text.lines().count();
+    if let Some(hit) = STREAMING.with_borrow(|s| s.get(place).filter(|(n, _)| *n == count).map(|(_, h)| h.clone())) {
+        return hit;
+    }
+    // Only finished lines: the one being written may be cut mid-token.
+    let done = text.rfind('\n').map_or("", |n| &text[..n]);
+    let made = highlight(lang, &lines(done)).map(Rc::new);
+    STREAMING.with_borrow_mut(|s| {
+        // Blocks that finished streaming leave entries behind.
+        if s.len() >= 64 {
+            s.clear();
         }
-        // A streaming code block leaves one entry per chunk behind.
-        if seen.len() >= CACHE {
-            seen.clear();
-        }
-        let made = highlight(lang, &lines(text)).map(Rc::new);
-        seen.insert(key, made.clone());
-        made
-    })
+        s.insert(place.to_string(), (count, made.clone()));
+    });
+    made
 }
 
 /// The code colours, for gpui-component's own code editor.
