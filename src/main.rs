@@ -227,3 +227,4 @@ mod open_url_tests {
         assert_eq!(super::file_path("file://localhost/tmp/x%C3%A9.txt"), Some("/tmp/xé.txt".into()));
         assert_eq!(super::file_path("https://example.com/x"), None);
     }
+}
