@@ -74,6 +74,8 @@ pub struct Composer {
     drag: Option<Range<usize>>,
     caret_on: bool,
     blink_epoch: usize,
+    /// Whether the composer has focus, so the caret blinks only then.
+    focused: bool,
     /// Each chip's box as last painted, in the window, by its index.
     chip_boxes: Vec<(usize, Bounds<Pixels>)>,
     /// The chip under the pointer, and its box.
@@ -117,11 +119,15 @@ impl Composer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         cx.on_focus(&focus, window, |s, _, cx| {
+            s.focused = true;
             s.wake_caret(cx);
             cx.emit(InputEvent::Focus);
         })
         .detach();
         cx.on_blur(&focus, window, |s, _, cx| {
+            // Stop blinking: every blink redraws the whole window.
+            s.focused = false;
+            s.blink_epoch += 1;
             s.drag = None;
             s.doc.marked = None;
             cx.emit(InputEvent::Blur);
@@ -143,6 +149,7 @@ impl Composer {
             drag: None,
             caret_on: true,
             blink_epoch: 0,
+            focused: false,
             chip_boxes: Vec::new(),
             hovered: None,
             commands: Vec::new(),
@@ -258,6 +265,9 @@ impl Composer {
     fn wake_caret(&mut self, cx: &mut Context<Self>) {
         self.caret_on = true;
         self.blink_epoch += 1;
+        if !self.focused {
+            return;
+        }
         let epoch = self.blink_epoch;
         cx.spawn(async move |this, cx| {
             loop {
