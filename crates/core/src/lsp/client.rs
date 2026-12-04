@@ -38,8 +38,14 @@ pub struct Client {
     log: UnboundedSender<Incoming>,
     pending: Pending,
     next_id: AtomicI64,
-    child: Mutex<Child>,
+    pid: u32,
+    /// `None` once the process has been handed off to be stopped.
+    child: Mutex<Option<Child>>,
 }
+
+/// The largest message body accepted from a server. A Content-Length beyond
+/// this is taken as a broken stream rather than allocated.
+const MAX_FRAME: usize = 64 * 1024 * 1024;
 
 fn logging() -> bool {
     std::env::var_os("CHAT_LSP_LOG").is_some()
@@ -53,6 +59,10 @@ impl Client {
         if let Some(path) = path {
             cmd.env("PATH", path);
         }
+        // Lead a process group of its own, so stopping it can take down
+        // whatever helpers it started too.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn().with_context(|| format!("could not start {command}"))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
@@ -82,13 +92,14 @@ impl Client {
             });
         }
 
-        let client = Arc::new(Self { outgoing, log, pending, next_id: AtomicI64::new(1), child: Mutex::new(child) });
+        let pid = child.id();
+        let client = Arc::new(Self { outgoing, log, pending, next_id: AtomicI64::new(1), pid, child: Mutex::new(Some(child)) });
         Ok((client, incoming))
     }
 
     /// The server's process id.
     pub fn pid(&self) -> u32 {
-        self.child.lock().unwrap().id()
+        self.pid
     }
 
     fn send(&self, message: Value) {
@@ -126,7 +137,9 @@ impl Client {
 
     /// Stop the server now, without asking.
     pub fn kill(&self) {
-        let _ = self.child.lock().unwrap().kill();
+        if let Some(child) = self.child.lock().unwrap().take() {
+            std::thread::spawn(move || stop(child));
+        }
     }
 
     /// Ask the server to stop, then make sure it does.
@@ -141,17 +154,42 @@ impl Client {
             }
             this.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
             std::thread::sleep(std::time::Duration::from_millis(200));
-            let _ = this.child.lock().unwrap().kill();
+            let child = this.child.lock().unwrap().take();
+            if let Some(child) = child {
+                stop(child);
+            }
         });
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Ok(child) = self.child.get_mut() {
-            let _ = child.kill();
+        let child = match self.child.get_mut() {
+            Ok(child) => child.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(child) = child {
+            std::thread::spawn(move || stop(child));
         }
     }
+}
+
+/// Kill a server and its process group, then reap it so it doesn't linger as
+/// a zombie. May block briefly; call it off the UI thread.
+fn stop(mut child: Child) {
+    #[cfg(unix)]
+    {
+        // The server leads its own group (see `spawn`), and isn't reaped yet,
+        // so its pid still names that group and can't have been reused.
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// A message as one log line: its direction, method and id, and a little of
@@ -215,7 +253,11 @@ pub(super) fn read_frame(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
             length = Some(value.trim().parse::<usize>().context("bad Content-Length")?);
         }
     }
-    let mut body = vec![0; length.unwrap_or(0)];
+    let length = length.unwrap_or(0);
+    if length > MAX_FRAME {
+        return Err(anyhow!("Content-Length {length} is over the {MAX_FRAME}-byte limit"));
+    }
+    let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
     Ok(Some(body))
 }
@@ -305,6 +347,37 @@ mod tests {
         let mut reader = Cursor::new(frame(&message));
         let body = read_frame(&mut reader).unwrap().unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), message);
+    }
+
+    #[test]
+    fn refuses_oversized_frames() {
+        let header = format!("Content-Length: {}\r\n\r\n", MAX_FRAME + 1);
+        let mut reader = Cursor::new(header.into_bytes());
+        assert!(read_frame(&mut reader).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_reaps_the_whole_group() {
+        // A shell that starts a grandchild, as servers with helpers do.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"]).stdout(Stdio::piped());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let grandchild = line.trim().to_string();
+        let pid = child.id().to_string();
+        stop(child);
+        let alive = |pid: &str| Command::new("/bin/kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success();
+        // Reaped, so not even a zombie is left to signal.
+        assert!(!alive(&pid));
+        // The grandchild went down with the group; give init a moment to reap it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while alive(&grandchild) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive(&grandchild));
     }
 
     #[test]
