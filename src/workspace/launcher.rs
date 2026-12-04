@@ -186,6 +186,9 @@ impl Workspace {
             return;
         }
         let item = items.swap_remove(index);
+        // What's picked decides where focus goes; what had it may not be
+        // showing any more.
+        self.return_focus = Some(self.focus.clone());
         self.close_launcher(window, cx);
         match item.target {
             Target::Command(action) => window.dispatch_action(action, cx),

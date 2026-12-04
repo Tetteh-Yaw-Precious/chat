@@ -34,11 +34,17 @@ impl Workspace {
 
     pub(super) fn open_thread_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The transcript is the chat tab's: bring it forward.
+        let was = self.active;
         if let Some(chat) = self.tabs.iter().position(|t| t.kind == TabKind::Chat) {
             self.active = chat;
         }
         self.thread_find_open = true;
         self.remember_focus(window, cx);
+        // What had focus was in the tab just left, out of sight: closing
+        // goes to the composer instead.
+        if self.active != was {
+            self.return_focus = None;
+        }
         self.thread_find.update(cx, |s, cx| s.focus(window, cx));
         window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
         self.sync_thread_find(true, cx);
