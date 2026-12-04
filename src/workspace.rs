@@ -49,7 +49,7 @@ use crate::{
     agent::{self, Command, Event, Role, Setting},
     store,
     menu::{self as popover, Menu},
-    model::{Block, Project, Session, Thread, ThreadState, tilde},
+    model::{Block, Project, ProjectId, Session, Thread, ThreadState, tilde},
     settings::{ActivityMode, FollowUpMode, SaveMode, Settings, ThreadSort},
     theme::{MonoText, Palette, mono, palette},
 };
@@ -274,7 +274,7 @@ pub struct Workspace {
     /// The browser tab each thread's agent works in, by thread id.
     agent_browsers: HashMap<usize, usize>,
     /// Projects not showing, by index, as they were left.
-    views: HashMap<usize, ProjectView>,
+    views: HashMap<ProjectId, ProjectView>,
     thread_search: Entity<InputState>,
     /// The find bar over the transcript (⌘ F), and whether it's showing.
     thread_find: Entity<InputState>,
@@ -292,7 +292,7 @@ pub struct Workspace {
     /// What the last content search found, once it's done.
     thread_hits: Option<search::Results>,
     /// The search under way: for which project and query.
-    thread_searching: Option<(usize, String, Task<()>)>,
+    thread_searching: Option<(ProjectId, String, Task<()>)>,
     /// The message being written, its files and snippets as chips.
     composer: Entity<composer::Composer>,
     command_index: usize,
@@ -426,7 +426,7 @@ pub struct Workspace {
     effort_track: Rc<std::cell::Cell<Bounds<Pixels>>>,
     effort_dragging: bool,
     /// The project being renamed, and the field its new name is typed in.
-    renaming: Option<usize>,
+    renaming: Option<ProjectId>,
     rename_input: Entity<InputState>,
     /// The project being added, while its popover is open: the folders picked so far.
     new_project: Option<Vec<PathBuf>>,
@@ -448,7 +448,7 @@ pub struct Workspace {
     drafts: HashMap<usize, composer::Draft>,
     restore_draft: bool,
     /// A project's commit message and thread search, kept while it isn't showing.
-    project_inputs: HashMap<usize, (String, String)>,
+    project_inputs: HashMap<ProjectId, (String, String)>,
     restore_project_inputs: bool,
     /// Files and symbols to mention with `@`, for the current project.
     mention_index: Option<Rc<mentions::Index>>,
@@ -842,12 +842,14 @@ impl Workspace {
             thread: self.current_thread().map(|t| t.id),
             git_repo: self.git_repo.take(),
         };
-        self.views.insert(self.project, leaving);
+        let leaving_id = self.current_project().id;
+        self.views.insert(leaving_id, leaving);
         let inputs = (self.commit_message.read(cx).value().to_string(), self.thread_search.read(cx).value().to_string());
-        self.project_inputs.insert(self.project, inputs);
+        self.project_inputs.insert(leaving_id, inputs);
         self.restore_project_inputs = true;
         self.project = index;
-        let back = self.views.remove(&index);
+        let id = self.current_project().id;
+        let back = self.views.remove(&id);
         let thread = back.as_ref().and_then(|v| v.thread);
         match back {
             Some(view) => {
@@ -893,14 +895,14 @@ impl Workspace {
     /// thread, once typing pauses.
     fn search_threads(&mut self, cx: &mut Context<Self>) {
         let query = self.thread_search.read(cx).value().trim().to_string();
-        let project = self.project;
+        let project = self.current_project().id;
         if query.is_empty() {
             self.thread_hits = None;
             self.thread_searching = None;
             return;
         }
         // The input also notifies on cursor moves and focus.
-        let same = |p: usize, q: &str| p == project && q == query;
+        let same = |p: ProjectId, q: &str| p == project && q == query;
         if self.thread_hits.as_ref().is_some_and(|r| same(r.project, &r.query))
             || self.thread_searching.as_ref().is_some_and(|(p, q, _)| same(*p, q))
         {
@@ -913,7 +915,7 @@ impl Workspace {
                 // Threads read in are searched as they are, saved or not; the
                 // rest through the database's index.
                 let Ok(Some((mut docs, db, ids))) = this.update(cx, |s, _| {
-                    let p = s.projects.get(project)?;
+                    let p = s.projects.iter().find(|p| p.id == project)?;
                     let docs: Vec<search::Doc> = p.threads.iter().filter(|t| !t.unloaded).map(search::doc).collect();
                     let ids: HashMap<i64, usize> = p.threads.iter().filter(|t| t.unloaded).filter_map(|t| Some((t.stored?, t.id))).collect();
                     let db = s.store.as_ref().map(|st| (st.path().to_path_buf(), store::search_key(p)));
@@ -1053,6 +1055,8 @@ impl Workspace {
         if self.projects.get(project).is_none_or(|p| p.path.is_none()) {
             return;
         }
+        // The panel doesn't block the rail, which may change while it's up.
+        let project = self.projects[project].id;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1064,7 +1068,7 @@ impl Workspace {
                 return;
             };
             let _ = this.update(cx, |s, cx| {
-                let p = &mut s.projects[project];
+                let Some(p) = s.projects.iter_mut().find(|p| p.id == project) else { return };
                 for path in paths {
                     if !p.roots().contains(&path) {
                         p.folders.push(path);
@@ -1092,11 +1096,17 @@ impl Workspace {
             return;
         };
         let message = format!("Remove “{}”?", project.name);
+        // The prompt doesn't block the rail, which may change while it's up.
+        let id = project.id;
         let detail = "Its folders stay on disk, and its threads are kept: add the folder again to get them back. Agents and terminals running in it are stopped.";
         let answer = window.prompt(PromptLevel::Warning, &message, Some(detail), &["Remove", "Cancel"], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |s, cx| s.remove_project(index, cx));
+                let _ = this.update(cx, |s, cx| {
+                    if let Some(index) = s.projects.iter().position(|p| p.id == id) {
+                        s.remove_project(index, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -1113,25 +1123,25 @@ impl Workspace {
             self.select_project(index - 1, cx);
         }
         let project = self.projects.remove(index);
+        let project_id = project.id;
         let ids: HashSet<usize> = project.threads.iter().map(|t| t.id).collect();
         // Dropping the sessions and the view stops its agents and shells.
         drop(project);
         self.live.retain(|id| !ids.contains(id));
         self.drafts.retain(|id, _| !ids.contains(id));
         self.git_picks.retain(|(thread, _), _| thread.is_none_or(|t| !ids.contains(&t)));
-        self.views.remove(&index);
-        self.project_inputs.remove(&index);
-        // Everything kept by project index after it moves up one.
-        let shift = |i: usize| if i > index { i - 1 } else { i };
-        self.project = shift(self.project);
-        self.renaming = self.renaming.filter(|&i| i != index).map(shift);
+        let gone = project_id;
+        self.views.remove(&gone);
+        self.project_inputs.remove(&gone);
+        if self.project > index {
+            self.project -= 1;
+        }
+        self.renaming = self.renaming.filter(|&id| id != gone);
         self.drop_slot = None;
-        self.views = std::mem::take(&mut self.views).into_iter().map(|(k, v)| (shift(k), v)).collect();
-        self.project_inputs = std::mem::take(&mut self.project_inputs).into_iter().map(|(k, v)| (shift(k), v)).collect();
-        if self.thread_hits.as_ref().is_some_and(|r| r.project >= index) {
+        if self.thread_hits.as_ref().is_some_and(|r| r.project == gone) {
             self.thread_hits = None;
         }
-        if self.thread_searching.as_ref().is_some_and(|(p, _, _)| *p >= index) {
+        if self.thread_searching.as_ref().is_some_and(|(p, _, _)| *p == gone) {
             self.thread_searching = None;
         }
         self.save_projects();
@@ -1145,17 +1155,14 @@ impl Workspace {
         }
         let project = self.projects.remove(from);
         self.projects.insert(to, project);
-        // Everything kept by project index follows its project.
-        let moved = |i: usize| match i {
+        // The one showing stays showing, wherever it went. Everything else is
+        // kept by project id, so it follows its project.
+        self.project = match self.project {
             i if i == from => to,
             i if from < to && i > from && i <= to => i - 1,
             i if from > to && i >= to && i < from => i + 1,
             i => i,
         };
-        self.project = moved(self.project);
-        self.renaming = self.renaming.map(moved);
-        self.views = std::mem::take(&mut self.views).into_iter().map(|(k, v)| (moved(k), v)).collect();
-        self.project_inputs = std::mem::take(&mut self.project_inputs).into_iter().map(|(k, v)| (moved(k), v)).collect();
         self.save_projects();
         cx.notify();
     }
@@ -1164,7 +1171,7 @@ impl Workspace {
         let Some(name) = self.projects.get(project).filter(|p| p.path.is_some()).map(|p| p.name.clone()) else {
             return;
         };
-        self.renaming = Some(project);
+        self.renaming = Some(self.projects[project].id);
         self.rename_position = position;
         self.rename_input.update(cx, |input, cx| {
             input.set_value(name, window, cx);
@@ -1176,10 +1183,10 @@ impl Workspace {
     }
     /// Keep the typed name (an empty one goes back to the folder's), or drop it.
     fn finish_rename(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.renaming.take() else {
+        let Some(id) = self.renaming.take() else {
             return;
         };
-        if keep && let Some(project) = self.projects.get_mut(index) {
+        if keep && let Some(project) = self.projects.iter_mut().find(|p| p.id == id) {
             let name = self.rename_input.read(cx).value().trim().to_string();
             project.name = match (&project.path, name.is_empty()) {
                 (Some(path), true) => crate::model::folder_name(path),
@@ -2433,7 +2440,8 @@ impl Render for Workspace {
             self.composer.update(cx, |s, cx| s.set_content(draft, cx));
         }
         if std::mem::take(&mut self.restore_project_inputs) {
-            let (commit, search) = self.project_inputs.remove(&self.project).unwrap_or_default();
+            let id = self.current_project().id;
+            let (commit, search) = self.project_inputs.remove(&id).unwrap_or_default();
             self.commit_message.update(cx, |s, cx| s.set_value(commit, window, cx));
             self.thread_search.update(cx, |s, cx| s.set_value(search, window, cx));
         }

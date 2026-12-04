@@ -899,7 +899,7 @@ impl Workspace {
         let query = self.thread_search.read(cx).value().trim().to_string();
         let q = query.to_lowercase();
         // Content hits for this query, once the background search is back.
-        let hits = self.thread_hits.as_ref().filter(|r| r.project == self.project && r.query == query);
+        let hits = self.thread_hits.as_ref().filter(|r| r.project == self.current_project().id && r.query == query);
         let searching = !q.is_empty() && hits.is_none();
         let mut list = col().py_1();
         let mut shown = 0;

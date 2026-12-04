@@ -36,7 +36,8 @@ pub struct Hit {
 
 /// What a finished search found, and for which project and query.
 pub struct Results {
-    pub project: usize,
+    /// The project's id.
+    pub project: u64,
     pub query: String,
     pub hits: Vec<Hit>,
 }

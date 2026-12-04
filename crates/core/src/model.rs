@@ -1026,7 +1026,17 @@ pub fn count(old: &str, new: &str) -> (usize, usize) {
     })
 }
 
+/// A project's identity while the app runs, which stays put as projects are
+/// added, moved and removed (unlike its place on the rail). Not saved.
+pub type ProjectId = u64;
+
+fn next_project_id() -> ProjectId {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Project {
+    pub id: ProjectId,
     pub name: String,
     /// `None` for regular chats, which aren't tied to a folder.
     pub path: Option<PathBuf>,
@@ -1038,7 +1048,7 @@ pub struct Project {
 }
 impl Project {
     pub fn chats() -> Self {
-        Self { name: "Chats".into(), path: None, folders: Vec::new(), own_key: None, threads: Vec::new() }
+        Self { id: next_project_id(), name: "Chats".into(), path: None, folders: Vec::new(), own_key: None, threads: Vec::new() }
     }
     /// What the project's threads and picks are filed under: its main folder's
     /// path, unless it shares that folder with another project. Empty for chats.
@@ -1051,6 +1061,7 @@ impl Project {
     }
     pub fn open(entry: crate::settings::ProjectEntry) -> Self {
         Self {
+            id: next_project_id(),
             name: entry.name.unwrap_or_else(|| folder_name(&entry.path)),
             path: Some(entry.path),
             folders: entry.folders,
