@@ -362,6 +362,8 @@ pub struct Workspace {
     git_snapshots: HashMap<PathBuf, Result<crate::git::Snapshot, String>>,
     git_diffs: HashMap<(PathBuf, bool), Result<crate::git::Diff, String>>,
     git_refreshing: bool,
+    /// Counts readings of open files from disk; only the latest is shown.
+    lsp_sync_generation: u64,
     /// How long the last refresh took to read; file events wait about that
     /// long again, so a build in an unignored folder can't keep git running nonstop.
     git_refresh_cost: Duration,
@@ -657,6 +659,7 @@ impl Workspace {
             git_snapshots: HashMap::new(),
             git_diffs: HashMap::new(),
             git_refreshing: false,
+            lsp_sync_generation: 0,
             git_refresh_cost: Duration::ZERO,
             git_queued: false,
             git_watch: None,
@@ -947,6 +950,22 @@ impl Workspace {
         self.thread_searching = Some((project, query, task));
     }
 
+    /// A subagent tab shows one of the thread's calls; another thread has none of them.
+    fn drop_foreign_subagent_tabs(&mut self) {
+        let Some(t) = self.current_thread() else { return };
+        let blocks = &t.blocks;
+        let keep: Vec<bool> = self
+            .tabs
+            .iter()
+            .map(|tab| match &tab.kind {
+                TabKind::Subagent(id) => crate::model::find_subagent(blocks, id).is_some(),
+                _ => true,
+            })
+            .collect();
+        let mut keep = keep.into_iter();
+        self.tabs.retain(|_| keep.next().unwrap_or(true));
+    }
+
     fn select_thread(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_dashboard(cx);
         let id = self.current_project().threads.get(index).map(|t| t.id);
@@ -957,19 +976,29 @@ impl Workspace {
             self.restore_draft = true;
         }
         self.thread = index;
-        // A saved thread's blocks are read in when it's first shown.
-        if let (Some(store), Some(t)) = (&self.store, self.projects[self.project].threads.get_mut(index)) {
-            store.load_blocks(t);
+        // A saved thread's blocks are read in when it's first shown, off the
+        // UI thread: a long thread took a moment to read and decode.
+        let reader = self.store.as_ref().zip(self.projects[self.project].threads.get(index)).and_then(|(store, t)| store.blocks_reader(t));
+        if let (Some(reader), Some(id)) = (reader, id) {
+            cx.spawn(async move |this, cx| {
+                let Some(loaded) = cx.background_executor().spawn(async move { reader() }).await else { return };
+                this.update(cx, |s, cx| {
+                    let Some(t) = s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else { return };
+                    store::fill_blocks(t, loaded);
+                    if s.current_thread().is_some_and(|t| t.id == id) {
+                        s.drop_foreign_subagent_tabs();
+                        s.transcript.scroll_to_bottom();
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
         }
         self.selection.borrow_mut().clear();
         self.active = 0;
-        // A subagent tab shows one of the thread's calls; another thread has none of them.
-        if let Some(t) = self.projects[self.project].threads.get(index) {
-            let blocks = &t.blocks;
-            self.tabs.retain(|tab| match &tab.kind {
-                TabKind::Subagent(id) => crate::model::find_subagent(blocks, id).is_some(),
-                _ => true,
-            });
+        if self.projects[self.project].threads.get(index).is_some_and(|t| !t.unloaded) {
+            self.drop_foreign_subagent_tabs();
         }
         self.follow = true;
         self.transcript.scroll_to_bottom();

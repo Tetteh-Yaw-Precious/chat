@@ -70,6 +70,39 @@ fn project_key(project: &Project) -> String {
     project.key()
 }
 
+/// A saved thread's blocks as read, with the hashes saves compare against.
+pub struct LoadedBlocks {
+    saved: Vec<u64>,
+    blocks: Vec<Block>,
+}
+
+fn read_blocks(conn: &Connection, id: i64) -> rusqlite::Result<LoadedBlocks> {
+    let mut query = conn.prepare_cached("SELECT body FROM blocks WHERE thread = ?1 ORDER BY seq")?;
+    let bodies = query.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(LoadedBlocks {
+        saved: bodies.iter().map(|b| hash(b)).collect(),
+        blocks: bodies
+            .iter()
+            // A block this build can't read takes its place as a notice; it's
+            // written back as that, the rest of the thread still readable.
+            .map(|b| serde_json::from_str(b).unwrap_or_else(|_| Block::Notice("Part of this thread couldn't be read.".into())))
+            .collect(),
+    })
+}
+
+/// Give `thread` the blocks read for it, if it still lacks them. Blocks added
+/// while they were being read (an agent's first events) follow them.
+pub fn fill_blocks(thread: &mut Thread, loaded: LoadedBlocks) {
+    if !thread.unloaded {
+        return;
+    }
+    let mut blocks = loaded.blocks;
+    blocks.append(&mut thread.blocks);
+    thread.blocks = blocks;
+    thread.saved = loaded.saved;
+    thread.unloaded = false;
+}
+
 fn hash(body: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut h);
@@ -207,27 +240,26 @@ impl Store {
     /// Read a saved thread's blocks back in, if they aren't already.
     pub fn load_blocks(&self, thread: &mut Thread) {
         let Some(id) = thread.stored.filter(|_| thread.unloaded) else { return };
-        let read = || -> rusqlite::Result<Vec<String>> {
-            let mut query = self.read.prepare_cached("SELECT body FROM blocks WHERE thread = ?1 ORDER BY seq")?;
-            let rows = query.query_map([id], |r| r.get::<_, String>(0))?;
-            rows.collect()
-        };
-        let bodies = match read() {
-            Ok(bodies) => bodies,
+        match read_blocks(&self.read, id) {
+            Ok(loaded) => fill_blocks(thread, loaded),
+            // Left unloaded: a save won't write over what couldn't be read.
+            Err(e) => eprintln!("chat: can't read thread {id}: {e}"),
+        }
+    }
+
+    /// Read a saved thread's blocks off the UI thread: a job to run in the
+    /// background, on a connection of its own, whose result goes to
+    /// [`fill_blocks`]. `None` when there's nothing to read.
+    pub fn blocks_reader(&self, thread: &Thread) -> Option<impl FnOnce() -> Option<LoadedBlocks> + Send + 'static> {
+        let id = thread.stored.filter(|_| thread.unloaded)?;
+        let path = self.path.clone();
+        Some(move || match connect(&path).and_then(|conn| read_blocks(&conn, id)) {
+            Ok(loaded) => Some(loaded),
             Err(e) => {
-                // Left unloaded: a save won't write over what couldn't be read.
                 eprintln!("chat: can't read thread {id}: {e}");
-                return;
+                None
             }
-        };
-        thread.saved = bodies.iter().map(|b| hash(b)).collect();
-        thread.blocks = bodies
-            .iter()
-            // A block this build can't read takes its place as a notice; it's
-            // written back as that, the rest of the thread still readable.
-            .map(|b| serde_json::from_str(b).unwrap_or_else(|_| Block::Notice("Part of this thread couldn't be read.".into())))
-            .collect();
-        thread.unloaded = false;
+        })
     }
 
     /// What a save has to write for these projects, worked out on the main

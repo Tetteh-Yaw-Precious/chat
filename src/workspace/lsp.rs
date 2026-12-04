@@ -466,24 +466,58 @@ impl Workspace {
     }
 
     /// Files may have changed on disk: show the open ones as they are now, and
-    /// send servers the ones that changed.
+    /// send servers the ones that changed. The files are read off the UI
+    /// thread; this runs whenever the watcher fires or the window is focused,
+    /// and with many large files open, reading them here made the window stall.
     pub(super) fn lsp_sync(&mut self, cx: &mut Context<Self>) {
+        let mut paths: Vec<PathBuf> = self.edits.keys().cloned().collect();
+        paths.extend(self.files.keys().filter(|p| !self.edits.contains_key(*p)).cloned());
+        for server in self.servers.all.values() {
+            paths.extend(server.documents().filter(|p| !self.edits.contains_key(*p)).cloned());
+        }
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() {
+            return;
+        }
+        self.lsp_sync_generation += 1;
+        let generation = self.lsp_sync_generation;
+        cx.spawn(async move |this, cx| {
+            let disk: HashMap<PathBuf, String> = cx
+                .background_executor()
+                .spawn(async move { paths.into_iter().filter_map(|p| read_text(&p).map(|t| (p, t))).collect() })
+                .await;
+            this.update(cx, |s, cx| {
+                // A later reading is on its way, and is the one to show.
+                if s.lsp_sync_generation == generation {
+                    s.apply_disk(disk, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Show what [`Self::lsp_sync`] read from disk.
+    fn apply_disk(&mut self, disk: HashMap<PathBuf, String>, cx: &mut Context<Self>) {
         // A file in an editor follows the editor; its editor takes what changed
         // on disk, or asks when there are unsaved edits.
         let edited: Vec<PathBuf> = self.edits.keys().cloned().collect();
         for path in &edited {
-            if let Some(disk) = read_text(path) {
-                self.edit_changed_on_disk(path, &disk, cx);
+            if let Some(text) = disk.get(path) {
+                self.edit_changed_on_disk(path, text, cx);
             }
         }
         let stale: Vec<PathBuf> = self
             .files
             .iter()
             .filter(|(path, _)| !self.edits.contains_key(*path))
-            .filter_map(|(path, view)| view.as_ref().ok().filter(|v| read_text(path).is_some_and(|t| t != v.text)).map(|_| path.clone()))
+            .filter_map(|(path, view)| view.as_ref().ok().filter(|v| disk.get(path).is_some_and(|t| *t != v.text)).map(|_| path.clone()))
             .collect();
         for path in stale {
-            self.files.insert(path.clone(), read_lines(&path));
+            if let Some(text) = disk.get(&path) {
+                self.files.insert(path.clone(), Ok(Rc::new(FileView::from_text(text.clone()))));
+            }
             // The server's ranges were for the old text.
             if let Some(mark) = self.symbol.as_mut().filter(|m| source_path(&m.source) == *path) {
                 mark.server = None;
@@ -495,7 +529,7 @@ impl Workspace {
                 // What's typed, for a file in an editor; else what's on disk.
                 let text = match self.files.get(&path) {
                     Some(Ok(view)) if self.edits.contains_key(&path) => Some(view.text.clone()),
-                    _ => read_text(&path),
+                    _ => disk.get(&path).cloned(),
                 };
                 if let Some(text) = text {
                     server.update(&path, text);
