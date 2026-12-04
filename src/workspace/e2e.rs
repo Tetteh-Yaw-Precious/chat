@@ -2351,3 +2351,23 @@ fn launches_from_command_k(cx: &mut TestAppContext) {
     assert!(d.read(|s| !s.launcher.open));
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
+
+/// Closing ⌘K or the find bar gives the keys back to what had them.
+#[gpui::test]
+fn panels_give_focus_back(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let ws = d.ws.clone();
+    let composer_focused = |d: &mut Driver| d.cx.update(|window, cx| gpui::Focusable::focus_handle(ws.read(cx).composer.read(cx), cx).is_focused(window));
+    d.cx.update(|window, cx| ws.read(cx).composer.clone().update(cx, |c, cx| c.focus(window, cx)));
+    d.settle();
+    assert!(composer_focused(&mut d));
+    for (open, close) in [("cmd-k", "escape"), ("cmd-f", "escape")] {
+        d.keys(open);
+        assert!(!composer_focused(&mut d), "{open} takes the keys");
+        d.keys(close);
+        assert!(composer_focused(&mut d), "closing what {open} opened gives them back");
+    }
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}

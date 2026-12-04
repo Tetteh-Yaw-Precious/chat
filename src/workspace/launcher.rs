@@ -107,6 +107,7 @@ impl Workspace {
             return self.close_launcher(window, cx);
         }
         self.launcher.open = true;
+        self.remember_focus(window, cx);
         self.launcher.selected = 0;
         self.launcher.scroll.scroll_to_item(0);
         self.launcher.input.update(cx, |s, cx| {
@@ -118,7 +119,7 @@ impl Workspace {
 
     pub(super) fn close_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.launcher.open = false;
-        self.focus.focus(window);
+        self.give_back_focus(window, cx);
         cx.notify();
     }
 

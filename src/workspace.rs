@@ -279,6 +279,8 @@ pub struct Workspace {
     /// The find bar over the transcript (⌘ F), and whether it's showing.
     thread_find: Entity<InputState>,
     thread_find_open: bool,
+    /// What had focus before ⌘K or a find bar opened, to give it back on close.
+    return_focus: Option<FocusHandle>,
     /// The search box atop the Files page (⌘ ⇧ O), and whether it's showing.
     file_find: Entity<InputState>,
     file_find_open: bool,
@@ -608,6 +610,7 @@ impl Workspace {
             thread_search,
             thread_find,
             thread_find_open: false,
+            return_focus: None,
             file_find,
             file_find_open: false,
             file_find_selected: 0,
