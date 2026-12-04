@@ -56,6 +56,13 @@ pub(super) struct RemoteState {
     /// The paths each message names, by a hash of its text, so transcripts
     /// aren't parsed again on every push.
     mentions: RefCell<HashMap<u64, Rc<Vec<String>>>>,
+    /// Counts changes to threads, and when each thread last changed, so a
+    /// transcript is only rebuilt for a phone once it has changed.
+    changes: u64,
+    changed: HashMap<usize, u64>,
+    /// Pushes so far; every few, transcripts are rebuilt whether or not they
+    /// seem to have changed, to catch changes that don't mark them.
+    ticks: u64,
     /// Everything sent, for tests to read.
     #[cfg(test)]
     pub(super) log: RefCell<Vec<(ConnId, String)>>,
@@ -72,6 +79,8 @@ struct Conn {
     /// A hash of what was last sent of each kind, so only changes go out.
     /// Projects, threads, the transcript, and its folders' git changes.
     sent: [Option<u64>; 4],
+    /// The thread whose transcript was last built for it, and its change count then.
+    built: Option<(usize, u64)>,
 }
 
 struct Pairing {
@@ -118,6 +127,9 @@ impl RemoteState {
             git: HashMap::new(),
             git_reading: HashSet::new(),
             mentions: RefCell::default(),
+            changes: 0,
+            changed: HashMap::new(),
+            ticks: 0,
             #[cfg(test)]
             log: RefCell::default(),
         }
@@ -371,6 +383,10 @@ impl Workspace {
     }
 
     pub(super) fn remote_incoming(&mut self, message: Incoming, cx: &mut Context<Self>) {
+        // What a phone asks may change what it's shown: build it all again.
+        for c in self.remote.conns.values_mut() {
+            c.built = None;
+        }
         match message {
             Incoming::Failed(error) => {
                 self.remote.error = Some(format!("Couldn't start remote access: {error}"));
@@ -407,7 +423,7 @@ impl Workspace {
     /// pairing secret waits for the Mac to accept it, anyone else is turned away.
     fn remote_hello(&mut self, conn: ConnId, device: String, name: String, secret: Option<String>, cx: &mut Context<Self>) {
         let Some(mac) = self.remote.server.as_ref().map(|s| s.id().to_string()) else { return };
-        let fresh = || Conn { device: device.clone(), authorized: false, direct: false, project: None, thread: None, sent: [None; 4] };
+        let fresh = || Conn { device: device.clone(), authorized: false, direct: false, project: None, thread: None, sent: [None; 4], built: None };
         if let Some(known) = self.remote.saved.devices.iter_mut().find(|d| d.id == device) {
             known.last_seen = Some(chrono::Utc::now().timestamp_millis());
             if !name.is_empty() {
@@ -667,6 +683,12 @@ impl Workspace {
         self.save_soon(cx);
     }
 
+    /// Note that thread `id` changed, for phones looking at it.
+    pub(super) fn remote_changed(&mut self, id: usize) {
+        self.remote.changes += 1;
+        self.remote.changed.insert(id, self.remote.changes);
+    }
+
     /// Send each phone what changed in what it's looking at; expire a stale pairing.
     pub(super) fn remote_tick(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = &self.remote.pairing {
@@ -680,20 +702,31 @@ impl Workspace {
             return;
         }
         let projects = json!({"type": "projects", "mac": self.remote.mac_name, "projects": self.project_infos()}).to_string();
-        let conns: Vec<(ConnId, Option<String>, Option<usize>, [Option<u64>; 4])> = self
+        self.remote.ticks += 1;
+        // Every 2s, rebuild what's shown even if nothing marked it changed.
+        let full = self.remote.ticks % 5 == 0;
+        type Looking = (ConnId, Option<String>, Option<usize>, [Option<u64>; 4], Option<(usize, u64)>);
+        let conns: Vec<Looking> = self
             .remote
             .conns
             .iter()
             .filter(|(_, c)| c.authorized)
-            .map(|(k, c)| (*k, c.project.clone(), c.thread, c.sent))
+            .map(|(k, c)| (*k, c.project.clone(), c.thread, c.sent, c.built))
             .collect();
-        for (conn, project, thread, sent) in conns {
+        for (conn, project, thread, sent, built) in conns {
             let mut out = [None, None, None, None];
             out[0] = Some(projects.clone());
             if let Some(key) = &project
                 && let Some(pr) = self.projects.iter().find(|p| &project_key(p) == key)
             {
                 out[1] = Some(json!({"type": "threads", "project": key, "threads": thread_infos(pr)}).to_string());
+            }
+            let changed = thread.map(|id| (id, self.remote.changed.get(&id).copied().unwrap_or(0)));
+            // Building a transcript reads every block and looks up the media it
+            // names on disk: skip it while the thread hasn't changed.
+            let thread = thread.filter(|_| full || built != changed);
+            if let Some(c) = self.remote.conns.get_mut(&conn) {
+                c.built = changed;
             }
             if let Some(id) = thread
                 && let Some((p, i)) = self.locate(id)

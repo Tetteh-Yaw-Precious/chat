@@ -1379,6 +1379,7 @@ impl Workspace {
         }
     }
     fn on_event(&mut self, id: usize, event: Event, cx: &mut Context<Self>) {
+        self.remote_changed(id);
         let seen = self.window_active && self.current_thread().is_some_and(|t| t.id == id);
         let current = self.current_thread().is_some_and(|t| t.id == id);
         let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
