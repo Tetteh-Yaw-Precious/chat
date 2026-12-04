@@ -6,10 +6,10 @@
 //!
 //! It keeps the input's key context (`Input`) and actions, so the app's
 //! bindings and the menus that capture keys before it work as they did.
-pub(super) mod doc;
-pub(super) mod layout;
+pub mod doc;
+pub mod layout;
 
-use super::FileMention;
+use crate::mention::FileMention;
 use crate::theme::{mono_size, palette};
 use doc::{Content, Doc, EditKind, OBJ};
 use gpui::*;
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::{ops::Range, rc::Rc, time::Duration};
 
 /// What the composer holds: its text and the chips in it.
-pub(super) type Draft = Content<FileMention>;
+pub type Draft = Content<FileMention>;
 
 /// A chip's box: padding, icon, gap before the name, and room around it.
 const CHIP_PAD_LEFT: f32 = 8.;
@@ -54,7 +54,7 @@ struct LayoutKey {
     mono_size: f32,
 }
 
-pub(super) struct Composer {
+pub struct Composer {
     focus: FocusHandle,
     doc: Doc<FileMention>,
     placeholder: SharedString,
@@ -79,14 +79,14 @@ pub(super) struct Composer {
     /// The chip under the pointer, and its box.
     hovered: Option<(usize, Bounds<Pixels>)>,
     /// The slash commands on offer, so one typed at the start shows as such.
-    pub(super) commands: Vec<String>,
+    pub commands: Vec<String>,
 }
 
 impl EventEmitter<InputEvent> for Composer {}
 
 /// A right-click in the composer, at this point in the window: the
 /// workspace answers with the edit menu.
-pub(super) struct ContextMenu(pub Point<Pixels>);
+pub struct ContextMenu(pub Point<Pixels>);
 
 impl EventEmitter<ContextMenu> for Composer {}
 
@@ -114,7 +114,7 @@ struct Clip {
 }
 
 impl Composer {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         cx.on_focus(&focus, window, |s, _, cx| {
             s.wake_caret(cx);
@@ -149,87 +149,87 @@ impl Composer {
         }
     }
 
-    pub(super) fn placeholder(mut self, text: impl Into<SharedString>) -> Self {
+    pub fn placeholder(mut self, text: impl Into<SharedString>) -> Self {
         self.placeholder = text.into();
         self
     }
 
     /// Grow with the text from `min` rows to `max`, then scroll.
-    pub(super) fn rows(mut self, min: usize, max: usize) -> Self {
+    pub fn rows(mut self, min: usize, max: usize) -> Self {
         self.min_rows = min.max(1);
         self.max_rows = max.max(self.min_rows);
         self
     }
 
     /// The text, with each chip as an object-replacement character.
-    pub(super) fn value(&self) -> &str {
+    pub fn value(&self) -> &str {
         self.doc.text()
     }
 
-    pub(super) fn content(&self) -> &Draft {
+    pub fn content(&self) -> &Draft {
         self.doc.content()
     }
 
-    pub(super) fn chips(&self) -> &[FileMention] {
+    pub fn chips(&self) -> &[FileMention] {
         self.doc.chips()
     }
 
     /// What's selected, chips and all.
-    #[cfg(test)]
-    pub(super) fn selected(&self) -> Draft {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn selected(&self) -> Draft {
         self.doc.content().slice(self.doc.selection())
     }
 
     /// Where chip `index` was last painted, in the window.
-    #[cfg(test)]
-    pub(super) fn chip_box(&self, index: usize) -> Option<Bounds<Pixels>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn chip_box(&self, index: usize) -> Option<Bounds<Pixels>> {
         self.chip_boxes.iter().find(|(i, _)| *i == index).map(|(_, b)| *b)
     }
 
     /// The picture being previewed for a hovered chip.
-    #[cfg(test)]
-    pub(super) fn previewing(&self) -> Option<std::path::PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn previewing(&self) -> Option<std::path::PathBuf> {
         let (index, _) = self.hovered?;
         self.doc.chips().get(index)?.image.clone()
     }
 
     /// The caret, in bytes.
-    pub(super) fn cursor(&self) -> usize {
+    pub fn cursor(&self) -> usize {
         self.doc.cursor()
     }
 
-    pub(super) fn is_focused(&self, window: &Window) -> bool {
+    pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
     }
 
-    pub(super) fn focus(&mut self, window: &mut Window, _: &mut Context<Self>) {
+    pub fn focus(&mut self, window: &mut Window, _: &mut Context<Self>) {
         window.focus(&self.focus);
     }
 
     /// Replace everything, caret at the end.
-    pub(super) fn set_content(&mut self, content: Draft, cx: &mut Context<Self>) {
+    pub fn set_content(&mut self, content: Draft, cx: &mut Context<Self>) {
         self.doc.set(content);
         self.scroll = px(0.);
         self.changed(cx);
     }
 
-    pub(super) fn set_value(&mut self, text: impl AsRef<str>, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_value(&mut self, text: impl AsRef<str>, _: &mut Window, cx: &mut Context<Self>) {
         self.set_content(Content::plain(text.as_ref()), cx);
     }
 
     /// Put `with` in place of `range` (bytes), the caret after it.
-    pub(super) fn replace(&mut self, range: Range<usize>, with: Draft, cx: &mut Context<Self>) {
+    pub fn replace(&mut self, range: Range<usize>, with: Draft, cx: &mut Context<Self>) {
         self.doc.replace(range, with, EditKind::Other);
         self.changed(cx);
     }
 
     /// Put `with` in place of the selection.
-    pub(super) fn insert_content(&mut self, with: Draft, cx: &mut Context<Self>) {
+    pub fn insert_content(&mut self, with: Draft, cx: &mut Context<Self>) {
         self.replace(self.doc.selection(), with, cx);
     }
 
     /// Typed text in place of the selection.
-    pub(super) fn insert(&mut self, text: impl AsRef<str>, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn insert(&mut self, text: impl AsRef<str>, _: &mut Window, cx: &mut Context<Self>) {
         self.insert_text(text.as_ref(), cx);
     }
 
@@ -500,7 +500,7 @@ impl Composer {
         self.select_to(to, cx);
     }
 
-    pub(super) fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.doc.select_all();
         self.moved(cx);
     }
@@ -547,17 +547,17 @@ impl Composer {
         true
     }
 
-    pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         self.copy_selection(cx);
     }
 
-    pub(super) fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         if self.copy_selection(cx) {
             self.delete_to(self.doc.cursor(), cx);
         }
     }
 
-    pub(super) fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else { return };
         // Copied from a composer: the chips come back as chips.
         if let Some(clip) = item.entries().first().and_then(|e| match e {
@@ -621,7 +621,7 @@ impl Composer {
     }
 
     /// Whether some text or chips are selected, for the menu to cut or copy.
-    pub(super) fn has_selection(&self) -> bool {
+    pub fn has_selection(&self) -> bool {
         !self.doc.selection().is_empty()
     }
 
@@ -664,7 +664,7 @@ impl Composer {
     fn preview(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         let (index, chip) = self.hovered?;
         // A comment's chip shows what was said, above it.
-        if let Some(comment) = super::mentions::Comment::from_reference(&self.doc.chips().get(index)?.reference) {
+        if let Some(comment) = crate::mention::Comment::from_reference(&self.doc.chips().get(index)?.reference) {
             let anchored = anchored()
                 .position(chip.origin - point(px(0.), px(PREVIEW_GAP)))
                 .anchor(Corner::BottomLeft)
@@ -1162,7 +1162,7 @@ impl Element for ComposerElement {
 }
 
 /// A comment as its hover card shows it: what it's about, then what was said.
-pub(super) fn comment_card(comment: &super::mentions::Comment, colors: crate::theme::Palette) -> Div {
+pub fn comment_card(comment: &crate::mention::Comment, colors: crate::theme::Palette) -> Div {
     div()
         .flex()
         .flex_col()

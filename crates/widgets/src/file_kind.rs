@@ -7,7 +7,7 @@ use std::path::Path;
 
 /// A tint, resolved against the palette so it follows light and dark.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Tint {
+pub enum Tint {
     Muted,
     Blue,
     Purple,
@@ -20,7 +20,7 @@ pub(super) enum Tint {
 }
 
 impl Tint {
-    pub(super) fn color(self, colors: Palette) -> u32 {
+    pub fn color(self, colors: Palette) -> u32 {
         match self {
             Self::Muted => colors.muted,
             Self::Blue => colors.lane(0),
@@ -36,7 +36,7 @@ impl Tint {
 }
 
 /// The glyph and tint for a file, by its name first and then its extension.
-pub(super) fn file_kind(path: &Path) -> (SharedString, Tint) {
+pub fn file_kind(path: &Path) -> (SharedString, Tint) {
     use Tint::*;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let lower = name.to_ascii_lowercase();

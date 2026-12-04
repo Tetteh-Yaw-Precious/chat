@@ -84,58 +84,7 @@ pub(super) fn quote_mention(text: &str) -> FileMention {
     snippet(&format!("“{label}”"), "quote".into(), format!("\n\n{quoted}\n\n"), Glyph::Message.path())
 }
 
-/// A comment on part of the transcript or on lines of code: what it's about,
-/// what was said, and, for the transcript, where the part is, so it stays
-/// marked after the message goes. It rides in its chip's reference, which the
-/// transcript keeps, so nothing else has to remember it.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) struct Comment {
-    /// The quoted text, or the lines' reference (`Sprite.swift:44–47`).
-    pub about: String,
-    pub text: String,
-    /// The quoted span's ends in the thread's transcript.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub span: Option<(super::select::Point2, super::select::Point2)>,
-}
-
-const COMMENT: &str = "comment:";
-/// The longest quote a comment keeps, for its hover card.
-const ABOUT: usize = 400;
-
-impl Comment {
-    /// As a chip's reference. Escaped so a Markdown link target, which turns
-    /// backslashes, entities and angle brackets into something else, keeps it whole.
-    pub fn reference(&self) -> String {
-        let json = serde_json::to_string(self).unwrap_or_default();
-        let mut out = String::from(COMMENT);
-        for b in json.bytes() {
-            if b.is_ascii_alphanumeric() || b" -_.,:;!?'\"(){}=+*/#@$^~|".contains(&b) {
-                out.push(b as char);
-            } else {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
-        out
-    }
-
-    /// The comment a chip's reference holds, if it's a comment's.
-    pub fn from_reference(reference: &str) -> Option<Self> {
-        let rest = reference.strip_prefix(COMMENT)?.as_bytes();
-        let mut bytes = Vec::with_capacity(rest.len());
-        let mut i = 0;
-        while i < rest.len() {
-            if rest[i] == b'%' && i + 2 < rest.len() {
-                let hex = std::str::from_utf8(&rest[i + 1..i + 3]).ok()?;
-                bytes.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 3;
-            } else {
-                bytes.push(rest[i]);
-                i += 1;
-            }
-        }
-        serde_json::from_slice(&bytes).ok()
-    }
-}
+pub(super) use chat_widgets::mention::{ABOUT, Comment};
 
 /// `base` (a quote's or lines' chip) with `text` said about it: drawn the same,
 /// sending what it quotes and then the comment, and keeping the comment.
@@ -621,6 +570,34 @@ impl Workspace {
 mod tests {
     use super::{code_block, file_lines_mention, query_at, quote_mention, symbols};
     use std::path::Path;
+
+    /// A comment survives the trip into a sent message and back: written out
+    /// as the transcript keeps it, then read by the chip and by the marks.
+    #[test]
+    fn comments_survive_being_sent() {
+        use super::super::{chat, composer::Draft};
+        use super::{comment_mention, quote_mention};
+        let tricky = "Use `a < b` & \\escape\n“that” [here] > there — 100%\nok";
+        let span = Some((((3, 1), 4), ((3, 2), 9)));
+        let chip = comment_mention(quote_mention("the eyes <go> to the message & then"), "the eyes <go> to the message & then", tricky, span);
+        let mut draft = Draft::chip(chip);
+        draft.push_text(" and more");
+        let shown = chat::replace_file_mentions(&draft, chat::Mentions::Chips);
+        let (text, chips, comments) = chat_widgets::md::read_message(&shown);
+        assert_eq!(chips, 1, "still one chip: {shown}");
+        assert_eq!(comments.len(), 1);
+        let comment = &comments[0];
+        assert_eq!(comment.text, tricky.trim());
+        assert_eq!(comment.about, "the eyes <go> to the message & then");
+        assert_eq!(comment.span, span);
+        assert!(text.ends_with(" and more"));
+        let marks: Vec<_> = chat::sent_comments(&shown).collect();
+        assert_eq!(marks, [comment.clone()], "the marks read it too");
+        // What the agent gets: the quote, then the comment.
+        let sent = chat::replace_file_mentions(&draft, chat::Mentions::Paths);
+        assert!(sent.contains("> the eyes <go> to the message & then"));
+        assert!(sent.contains(tricky.trim()));
+    }
 
     #[test]
     fn fences_outlast_backticks_inside() {

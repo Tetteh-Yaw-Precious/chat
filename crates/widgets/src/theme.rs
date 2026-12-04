@@ -64,7 +64,7 @@ impl Global for Palette {}
 
 impl Palette {
     /// A palette without the app's settings, for tests of what's drawn with it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests(dark: bool) -> Self {
         Self::new(dark)
     }
@@ -286,5 +286,5 @@ fn apply(appearance: WindowAppearance, cx: &mut App) {
     t.scrollbar_thumb = c(p.quiet).opacity(0.45);
     t.scrollbar_thumb_hover = c(p.quiet).opacity(0.7);
     // The file editor colours code as the read-only views do.
-    t.highlight_theme = crate::workspace::editor_theme(p.dark);
+    t.highlight_theme = crate::syntax::editor_theme(p.dark);
 }

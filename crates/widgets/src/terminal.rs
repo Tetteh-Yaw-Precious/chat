@@ -1,5 +1,7 @@
 //! PTY I/O and VT state live off the UI thread; GPUI paints only the visible grid.
-use super::*;
+use crate::theme::{Palette, palette};
+use gpui::{prelude::FluentBuilder, *};
+use std::{path::PathBuf, time::Duration};
 use alacritty_terminal::{
     event::{Event as TerminalEvent, EventListener, Notify, WindowSize},
     event_loop::{EventLoop, Msg, Notifier},
@@ -15,7 +17,7 @@ use alacritty_terminal::{
     tty,
     vte::ansi::{Color, CursorShape, NamedColor},
 };
-use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::{StreamExt, channel::mpsc::{UnboundedSender, unbounded}};
 use gpui_component::{IconName, Sizable, input::{Input, InputState}};
 use std::sync::Arc;
 use super::ui::{icon, icon_button, row};
@@ -107,7 +109,7 @@ impl GridSize {
     }
 }
 
-pub(super) struct TerminalView {
+pub struct TerminalView {
     focus: FocusHandle,
     term: Arc<FairMutex<Term<Listener>>>,
     notifier: Notifier,
@@ -130,7 +132,7 @@ pub(super) struct TerminalView {
     pointer: Option<Point<Pixels>>,
     /// The link under the pointer while ⌘ is held: its cells and where it goes.
     link: Option<(Match, String)>,
-    pub(super) request_focus: bool,
+    pub request_focus: bool,
     find: Option<Find>,
     _events: Task<()>,
 }
@@ -239,25 +241,25 @@ impl TerminalView {
         }))
     }
     /// How far up from the bottom it's scrolled, and how much history there is.
-    #[cfg(test)]
-    pub(super) fn scroll_state(&self) -> (usize, usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scroll_state(&self) -> (usize, usize) {
         let term = self.term.lock();
         (term.grid().display_offset(), term.grid().history_size())
     }
 
-    #[cfg(test)]
-    pub(super) fn has_selection(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_selection(&self) -> bool {
         self.term.lock().selection.is_some()
     }
 
     /// With the find bar open: the lit match and how many there are.
-    #[cfg(test)]
-    pub(super) fn find_state(&self) -> Option<(Option<usize>, usize)> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn find_state(&self) -> Option<(Option<usize>, usize)> {
         self.find.as_ref().filter(|f| f.open).map(|f| (f.current, f.matches.len()))
     }
 
-    #[cfg(test)]
-    pub(super) fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.input(text.as_bytes().to_vec(), cx);
     }
 
@@ -1220,6 +1222,7 @@ fn trim_url(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     use alacritty_terminal::{event::VoidListener, vte::ansi::Processor};
 
     #[::core::prelude::v1::test]

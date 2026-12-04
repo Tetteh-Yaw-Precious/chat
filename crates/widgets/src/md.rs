@@ -77,7 +77,7 @@ struct Inline {
     /// Mentions drawn as chips: their range and icon.
     chips: Vec<(Range<usize>, SharedString)>,
     /// Chips standing for comments, which show what was said when hovered.
-    comments: Vec<(Range<usize>, super::mentions::Comment)>,
+    comments: Vec<(Range<usize>, crate::mention::Comment)>,
     /// Local images, drawn below the text: as written, and where they are.
     images: Vec<(String, std::path::PathBuf)>,
     /// Whether file paths written as plain text become links.
@@ -161,7 +161,7 @@ impl Inline {
                     let shown = name.text.replace(' ', "\u{a0}");
                     self.push(&format!("{}{shown}{}", CHIP_LEAD, CHIP_TRAIL), &chip);
                     self.chips.push((start..self.text.len(), icon.into()));
-                    if let Some(comment) = l.url.split_once('|').and_then(|(_, r)| super::mentions::Comment::from_reference(r)) {
+                    if let Some(comment) = l.url.split_once('|').and_then(|(_, r)| crate::mention::Comment::from_reference(r)) {
                         self.comments.push((start..self.text.len(), comment));
                     }
                 }
@@ -328,7 +328,7 @@ impl Inline {
 }
 
 /// A comment chip's hover card, as a view for the text's tooltip.
-struct CommentTip(super::mentions::Comment);
+struct CommentTip(crate::mention::Comment);
 
 impl Render for CommentTip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -469,7 +469,7 @@ fn chip_key(place: &str, text: &str) -> u64 {
 }
 
 /// A pill with a 1px edge, painted as two filled pills.
-pub(super) fn paint_pill(window: &mut Window, bounds: Bounds<Pixels>, fill_color: Hsla, edge: Hsla) {
+pub fn paint_pill(window: &mut Window, bounds: Bounds<Pixels>, fill_color: Hsla, edge: Hsla) {
     window.paint_quad(fill(bounds, edge).corner_radii(bounds.size.height / 2.));
     let inner = Bounds::from_corners(bounds.origin + point(px(1.), px(1.)), bounds.bottom_right() - point(px(1.), px(1.)));
     window.paint_quad(fill(inner, fill_color).corner_radii(inner.size.height / 2.));
@@ -815,7 +815,7 @@ pub fn render(
 /// Every file a message points at, as written: image and link targets, the
 /// paths of mentions, and paths named in its prose or code spans. Not yet
 /// resolved, so relative ones are still relative.
-pub(super) fn mentioned_paths(text: &str) -> Vec<String> {
+pub fn mentioned_paths(text: &str) -> Vec<String> {
     fn walk(nodes: &[Node], out: &mut Vec<String>) {
         for n in nodes {
             match n {
@@ -899,6 +899,19 @@ fn is_path(word: &str) -> bool {
     parts >= 2 && (first.is_alphanumeric() || first == '.' || first == '_') && (named || path.starts_with("./") || path.starts_with("../"))
 }
 
+/// A one-paragraph message as the transcript reads it, for the app's tests:
+/// its text, how many chips it holds, and the comments riding in them.
+#[cfg(any(test, feature = "test-support"))]
+pub fn read_message(src: &str) -> (String, usize, Vec<crate::mention::Comment>) {
+    let Ok(Node::Root(root)) = markdown::to_mdast(src, &markdown::ParseOptions::gfm()) else {
+        panic!("{src} doesn't parse")
+    };
+    let Node::Paragraph(p) = &root.children[0] else { panic!("{src} isn't a paragraph") };
+    let mut i = Inline::default();
+    i.walk(&p.children, &Style::default(), Breaks::Hard);
+    (i.text, i.chips.len(), i.comments.into_iter().map(|(_, c)| c).collect())
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
@@ -916,32 +929,6 @@ mod tests {
         let mut i = Inline::default();
         i.walk(&p.children, &Style::default(), breaks);
         i
-    }
-    /// A comment survives the trip into a sent message and back: written out
-    /// as the transcript keeps it, then read by the chip and by the marks.
-    #[test]
-    fn comments_survive_being_sent() {
-        use super::super::{chat, composer::Draft, mentions};
-        let tricky = "Use `a < b` & \\escape\n“that” [here] > there — 100%\nok";
-        let span = Some((((3, 1), 4), ((3, 2), 9)));
-        let chip = mentions::comment_mention(mentions::quote_mention("the eyes <go> to the message & then"), "the eyes <go> to the message & then", tricky, span);
-        let mut draft = Draft::chip(chip);
-        draft.push_text(" and more");
-        let shown = chat::replace_file_mentions(&draft, chat::Mentions::Chips);
-        let i = flatten(&shown, Breaks::Hard);
-        assert_eq!(i.chips.len(), 1, "still one chip: {shown}");
-        assert_eq!(i.comments.len(), 1);
-        let comment = &i.comments[0].1;
-        assert_eq!(comment.text, tricky.trim());
-        assert_eq!(comment.about, "the eyes <go> to the message & then");
-        assert_eq!(comment.span, span);
-        assert!(i.text.ends_with(" and more"));
-        let marks: Vec<_> = chat::sent_comments(&shown).collect();
-        assert_eq!(marks, [comment.clone()], "the marks read it too");
-        // What the agent gets: the quote, then the comment.
-        let sent = chat::replace_file_mentions(&draft, chat::Mentions::Paths);
-        assert!(sent.contains("> the eyes <go> to the message & then"));
-        assert!(sent.contains(tricky.trim()));
     }
     #[test]
     fn local_images_leave_the_text() {

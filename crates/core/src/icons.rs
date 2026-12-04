@@ -303,8 +303,8 @@ fn svg(file: &str) -> Option<&'static str> {
 /// Whole SVG files, served as they are.
 fn file(name: &str) -> Option<&'static [u8]> {
     Some(match name {
-        "claude.svg" => include_bytes!("../assets/icons/ai_claude.svg"),
-        "openai.svg" => include_bytes!("../assets/icons/ai_open_ai.svg"),
+        "claude.svg" => include_bytes!("../../../assets/icons/ai_claude.svg"),
+        "openai.svg" => include_bytes!("../../../assets/icons/ai_open_ai.svg"),
         _ => return None,
     })
 }

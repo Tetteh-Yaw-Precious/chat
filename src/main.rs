@@ -1,25 +1,11 @@
-mod agent;
-mod canvas;
-mod copy;
-mod editors;
-mod icons;
-mod git;
-mod git_watch;
-mod graph;
-mod lsp;
-mod menu;
-mod missions;
-mod model;
-mod notify;
-mod pasteboard;
-mod remote;
-mod settings;
-mod stats;
-mod store;
-mod theme;
-mod trash;
+// The non-UI half lives in crates/core; re-exported here so `crate::agent`
+// and friends keep resolving across the app.
+use chat_core::{
+    agent, canvas, copy, editors, git, git_watch, graph, icons, lsp, missions, model, notify, pasteboard, remote,
+    settings, stats, store, worktree_tool,
+};
+use chat_widgets::{menu, theme};
 mod workspace;
-mod worktree_tool;
 use gpui::*;
 use gpui_component::{Root, TitleBar};
 use workspace::*;

@@ -3,7 +3,7 @@
 use std::{env, fs, path::Path};
 
 fn main() {
-    let dir = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("migrations");
+    let dir = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../migrations");
     println!("cargo:rerun-if-changed={}", dir.display());
 
     let mut found = Vec::new();

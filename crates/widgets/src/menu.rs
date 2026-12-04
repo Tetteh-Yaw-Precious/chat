@@ -149,7 +149,7 @@ impl Focusable for Menu {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Menu {
     /// The labels of the items as built now, and of the open submenu's.
     pub fn labels(&self, cx: &App) -> (Vec<String>, Option<Vec<String>>) {

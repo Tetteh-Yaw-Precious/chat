@@ -7,40 +7,40 @@ mod dev_servers;
 mod served;
 mod chat;
 mod commands;
-mod composer;
+use chat_widgets::composer;
 mod dashboard;
 mod detached;
 mod editing;
 mod effort;
-mod file_kind;
+use chat_widgets::file_kind;
+use chat_widgets::mention::FileMention;
 mod find;
 mod launcher;
 mod chrome;
-mod md;
+use chat_widgets::md;
 mod media;
 mod mentions;
 mod missions;
 mod new_project;
 mod panes;
-mod retro_mac;
+use chat_widgets::retro_mac;
 mod self_update;
 mod preferences;
 mod remote;
-mod search;
-mod select;
+use chat_widgets::search;
+use chat_widgets::select;
 mod side;
 mod symbols;
 mod lsp;
 mod servers;
 mod git_panel;
 mod history;
-mod syntax;
-mod terminal;
+use chat_widgets::syntax;
+use chat_widgets::terminal;
 mod toast;
 mod usage;
-mod bubble;
+use chat_widgets::bubble;
 pub use terminal::init_terminal_keys;
-pub use syntax::editor_theme;
 mod ui;
 #[cfg(test)]
 mod e2e;
@@ -199,21 +199,6 @@ pub struct Entry {
     pub dir: bool,
     /// Git ignores it, or a folder it's in: shown faded.
     pub ignored: bool,
-}
-
-/// A chip in the composer: a file, folder, symbol or snippet.
-#[derive(Clone, Debug, PartialEq)]
-struct FileMention {
-    label: String,
-    /// What the agent receives in the mention's place: a path, or a snippet.
-    sent: String,
-    /// A one-line reference kept in the transcript's chip.
-    reference: String,
-    /// The icon drawn in the chip, by kind of file.
-    icon: SharedString,
-    /// A picture to show while the chip is hovered: an image file, or a
-    /// page annotation's screenshot.
-    image: Option<PathBuf>,
 }
 
 /// Folders that are never worth walking into.

@@ -1032,7 +1032,7 @@ fn text(block: ContentBlock) -> Option<String> {
     }
 }
 
-pub(crate) fn is_image(uri: &str) -> bool {
+pub fn is_image(uri: &str) -> bool {
     let ext = uri.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff")
 }
@@ -1480,7 +1480,7 @@ mod tests {
 
     #[test]
     fn answers_the_mock_agents_question() {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mock-agent.py");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
         if std::process::Command::new("python3").arg("--version").output().is_err() {
             return;
         }
@@ -1522,7 +1522,7 @@ mod tests {
 
     #[test]
     fn talks_to_the_mock_agent() {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mock-agent.py");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
         if std::process::Command::new("python3").arg("--version").output().is_err() {
             return;
         }
@@ -1591,7 +1591,7 @@ mod tests {
     /// Reopening a session keeps it, and its replay never reaches the thread.
     #[test]
     fn reopens_a_session_without_its_replay() {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mock-agent.py");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
         if std::process::Command::new("python3").arg("--version").output().is_err() {
             return;
         }
