@@ -295,6 +295,331 @@ pub fn local_date(ms: i64) -> NaiveDate {
     local(ms).date_naive()
 }
 
+impl Unit {
+    /// What a turn counts for, in this unit.
+    fn weight(self, t: &Turn) -> u64 {
+        match self {
+            Unit::Tokens => t.tokens.total(),
+            Unit::Turns => 1,
+        }
+    }
+}
+
+/// One day's turns, totted up over everything kept.
+#[derive(Default)]
+struct DayTotals<'a> {
+    tokens: u64,
+    turns: u32,
+    /// Some turn that day was counted live, not rebuilt.
+    counted: bool,
+    threads: HashSet<i64>,
+    projects: HashMap<&'a str, Tally>,
+}
+
+/// Tokens and turns, added up.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    tokens: u64,
+    turns: u32,
+}
+
+/// One thread's turns, totted up for its personal bests.
+struct ThreadTotals<'a> {
+    worked_ms: i64,
+    cost: f64,
+    files: u64,
+    /// The project of its first turn.
+    project: &'a str,
+    /// Unix ms.
+    last_active: i64,
+}
+
+/// The year's grid and what's read off it.
+struct Calendar {
+    heat: Vec<Day>,
+    heat_steps: [u64; 3],
+    heat_turn_steps: [u64; 3],
+    streak: u32,
+    longest_streak: u32,
+    biggest_day: Option<Day>,
+}
+
+struct Projects {
+    top: Vec<ProjectStat>,
+    rest: Option<ProjectStat>,
+    /// The name of the busiest.
+    busiest: Option<String>,
+}
+
+/// What the turns used: models, tools, cache, and permission answers.
+#[derive(Default)]
+struct Usage {
+    models: Vec<(String, u64)>,
+    tools: Vec<(String, u32, u32)>,
+    cache: Tokens,
+    allowed: u32,
+    denied: u32,
+}
+
+/// Every turn kept, by the local day it started.
+fn by_day(turns: &[Turn]) -> HashMap<NaiveDate, DayTotals<'_>> {
+    let mut by_day: HashMap<NaiveDate, DayTotals> = HashMap::new();
+    for t in turns {
+        let day = by_day.entry(local(t.started_at).date_naive()).or_default();
+        day.tokens += t.tokens.total();
+        day.turns += 1;
+        day.counted |= !t.rebuilt;
+        day.threads.extend(t.thread);
+        let p = day.projects.entry(t.project.as_str()).or_default();
+        p.tokens += t.tokens.total();
+        p.turns += 1;
+    }
+    by_day
+}
+
+/// A day as the dashboard shows it.
+fn day_of(by_day: &HashMap<NaiveDate, DayTotals>, date: NaiveDate, today: NaiveDate) -> Day {
+    let Some(totals) = by_day.get(&date) else {
+        return Day { date, tokens: 0, turns: 0, counted: false, threads: 0, future: date > today, projects: Vec::new() };
+    };
+    let mut projects: Vec<(String, u64, u32)> = totals.projects.iter().map(|(p, n)| (p.to_string(), n.tokens, n.turns)).collect();
+    projects.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)).then_with(|| a.0.cmp(&b.0)));
+    Day {
+        date,
+        tokens: totals.tokens,
+        turns: totals.turns,
+        counted: totals.counted,
+        threads: totals.threads.len() as u32,
+        future: date > today,
+        projects,
+    }
+}
+
+/// The values that split `counts` into four even groups.
+fn quartiles(mut counts: Vec<u64>) -> [u64; 3] {
+    counts.sort_unstable();
+    let q = |f: f64| counts.get((counts.len().saturating_sub(1) as f64 * f) as usize).copied().unwrap_or(0);
+    [q(0.25), q(0.5), q(0.75)]
+}
+
+/// Days in a row with something done, up to today. Today without anything
+/// yet doesn't break a streak: it's not over.
+fn current_streak(active_on: impl Fn(NaiveDate) -> bool, today: NaiveDate) -> u32 {
+    let mut streak = 0;
+    let mut d = if active_on(today) { today } else { today - Duration::days(1) };
+    while active_on(d) {
+        streak += 1;
+        d -= Duration::days(1);
+    }
+    streak
+}
+
+/// The most days in a row among `days`, in any order.
+fn longest_streak(mut days: Vec<NaiveDate>) -> u32 {
+    days.sort_unstable();
+    let (mut longest, mut run, mut prev) = (0u32, 0u32, None::<NaiveDate>);
+    for d in days {
+        run = if prev.is_some_and(|p| d - p == Duration::days(1)) { run + 1 } else { 1 };
+        longest = longest.max(run);
+        prev = Some(d);
+    }
+    longest
+}
+
+/// By day, over everything: the year's grid, streaks and the biggest day.
+fn calendar(turns: &[Turn], today: NaiveDate) -> Calendar {
+    let by_day = by_day(turns);
+    let end = today + Duration::days(6 - today.weekday().num_days_from_sunday() as i64);
+    let grid_start = end - Duration::days(53 * 7 - 1);
+    let heat: Vec<Day> = grid_start.iter_days().take(53 * 7).map(|d| day_of(&by_day, d, today)).collect();
+    let heat_steps = quartiles(heat.iter().filter(|d| d.counted && d.tokens > 0).map(|d| d.tokens).collect());
+    let heat_turn_steps = quartiles(heat.iter().filter(|d| !d.counted && d.turns > 0).map(|d| d.turns as u64).collect());
+    let streak = current_streak(|d| by_day.get(&d).is_some_and(|day| day.turns > 0), today);
+    let longest_streak = longest_streak(by_day.iter().filter(|(_, day)| day.turns > 0).map(|(d, _)| *d).collect());
+    let biggest_day = by_day
+        .iter()
+        .max_by_key(|(d, day)| (day.tokens, std::cmp::Reverse(**d)))
+        .filter(|(_, day)| day.tokens > 0)
+        .map(|(d, _)| day_of(&by_day, *d, today));
+    Calendar { heat, heat_steps, heat_turn_steps, streak, longest_streak, biggest_day }
+}
+
+/// Activity by the hour turns started and by weekday, local time.
+fn rhythm(in_range: &[&Turn], unit: Unit) -> ([u64; 24], [u64; 7]) {
+    let mut hours = [0u64; 24];
+    let mut weekdays = [0u64; 7];
+    for t in in_range {
+        let at = local(t.started_at);
+        hours[at.hour() as usize] += unit.weight(t);
+        weekdays[at.weekday().num_days_from_sunday() as usize] += unit.weight(t);
+    }
+    (hours, weekdays)
+}
+
+/// How many days the month starting on `start` has.
+fn days_in_month(start: NaiveDate) -> u32 {
+    let next = if start.month() == 12 { NaiveDate::from_ymd_opt(start.year() + 1, 1, 1) } else { NaiveDate::from_ymd_opt(start.year(), start.month() + 1, 1) };
+    next.map_or(30, |n| (n - start).num_days() as u32)
+}
+
+/// Turn amounts by day into running totals.
+fn running(v: &mut [f64]) {
+    let mut sum = 0.;
+    for x in v.iter_mut() {
+        sum += *x;
+        *x = sum;
+    }
+}
+
+/// Spend: this month against last. `first` is when the first turn kept
+/// started, Unix ms.
+fn spend(turns: &[Turn], first: Option<i64>, today: NaiveDate) -> Spend {
+    let month_start = today.with_day(1).unwrap_or(today);
+    let last_start = (month_start - Duration::days(1)).with_day(1).unwrap_or(month_start);
+    let mut this = vec![0.; today.day() as usize];
+    let mut last = vec![0.; days_in_month(last_start) as usize];
+    for t in turns {
+        let d = local(t.ended_at).date_naive();
+        if d >= month_start && d <= today {
+            this[d.day0() as usize] += t.cost;
+        } else if d >= last_start && d < month_start {
+            last[d.day0() as usize] += t.cost;
+        }
+    }
+    running(&mut this);
+    running(&mut last);
+    let first_day = first.map(local_date);
+    let from = first_day.filter(|d| *d >= month_start).map_or(0, |d| (d.day0() as usize).min(this.len().saturating_sub(1)));
+    let last = first_day.filter(|d| *d < month_start).map(|d| (last, if d >= last_start { d.day0() as usize } else { 0 }));
+    Spend {
+        this,
+        from,
+        last,
+        days: days_in_month(month_start),
+        month: month_start.format("%B").to_string(),
+        last_month: last_start.format("%B").to_string(),
+    }
+}
+
+/// Projects, ranked in `unit`: the top five, or six when that's all of
+/// them, and the rest rolled into one.
+fn projects(in_range: &[&Turn], unit: Unit, today: NaiveDate) -> Projects {
+    let mut by_project: HashMap<&str, (ProjectStat, HashSet<i64>)> = HashMap::new();
+    let thirty = today - Duration::days(29);
+    for t in in_range {
+        let (p, threads) = by_project.entry(t.project.as_str()).or_insert_with(|| {
+            (ProjectStat { name: project_name(&t.project), path: t.project.clone(), daily: vec![0; 30], ..Default::default() }, HashSet::new())
+        });
+        p.tokens += t.tokens.total();
+        p.weight += unit.weight(t);
+        p.turns += 1;
+        p.cost += t.cost;
+        p.last_active = p.last_active.max(t.ended_at);
+        threads.extend(t.thread);
+        let d = local(t.started_at).date_naive();
+        if d >= thirty && d <= today {
+            p.daily[(d - thirty).num_days() as usize] += unit.weight(t);
+        }
+    }
+    let mut ranked: Vec<ProjectStat> = by_project
+        .into_values()
+        .map(|(mut p, threads)| {
+            p.threads = threads.len();
+            p
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.name.cmp(&b.name)));
+    let busiest = ranked.first().map(|p| p.name.clone());
+    let rest: Vec<ProjectStat> = if ranked.len() > 6 { ranked.split_off(5) } else { Vec::new() };
+    let rest = (!rest.is_empty()).then(|| {
+        let mut others = ProjectStat { name: format!("{} others", rest.len()), daily: vec![0; 30], ..Default::default() };
+        for p in &rest {
+            others.tokens += p.tokens;
+            others.weight += p.weight;
+            others.turns += p.turns;
+            others.cost += p.cost;
+            others.threads += p.threads;
+            others.last_active = others.last_active.max(p.last_active);
+            for (a, b) in others.daily.iter_mut().zip(&p.daily) {
+                *a += b;
+            }
+        }
+        others
+    });
+    Projects { top: ranked, rest, busiest }
+}
+
+fn usage(in_range: &[&Turn]) -> Usage {
+    let mut models: HashMap<String, u64> = HashMap::new();
+    let mut tools: HashMap<&str, (u32, u32)> = HashMap::new();
+    let mut usage = Usage::default();
+    for t in in_range {
+        for (m, n) in &t.models {
+            *models.entry(model_name(m)).or_default() += n.output;
+        }
+        for (kind, calls, d) in &t.tools {
+            let e = tools.entry(kind).or_default();
+            e.0 += calls;
+            e.1 += d;
+        }
+        usage.cache.add(&t.tokens);
+        usage.allowed += t.allowed;
+        usage.denied += t.denied;
+    }
+    usage.models = models.into_iter().filter(|(_, n)| *n > 0).collect();
+    usage.models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    usage.tools = tools.into_iter().map(|(k, (c, d))| (k.to_string(), c, d)).collect();
+    usage.tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    usage
+}
+
+/// The last twelve weeks, Sunday to Saturday, oldest first.
+fn weeks(history: &History, today: NaiveDate) -> Vec<Week> {
+    let week_start = today - Duration::days(today.weekday().num_days_from_sunday() as i64);
+    (0..12)
+        .rev()
+        .map(|i| {
+            let start = week_start - Duration::weeks(i);
+            let within = |ms: i64| {
+                let d = local(ms).date_naive();
+                d >= start && d < start + Duration::weeks(1)
+            };
+            let readings = history.limits.iter().filter(|l| within(l.at));
+            let peak = readings.clone().filter(|l| l.window == "seven_day").filter_map(|l| l.used).fold(None, |m: Option<f64>, u| Some(m.map_or(u, |m| m.max(u))));
+            let hits = readings.filter(|l| l.window == "five_hour" && l.status == "rejected").map(|l| l.resets_at).collect::<HashSet<_>>().len() as u32;
+            let (adds, dels) = history.turns.iter().filter(|t| within(t.started_at)).fold((0, 0), |(a, d), t| (a + t.adds, d + t.dels));
+            Week { start, peak, hits, adds, dels }
+        })
+        .collect()
+}
+
+/// Personal bests, over everything.
+fn bests(history: &History, biggest_day: Option<Day>) -> Bests {
+    let mut per_thread: HashMap<i64, ThreadTotals> = HashMap::new();
+    for t in &history.turns {
+        let Some(id) = t.thread else { continue };
+        let e = per_thread.entry(id).or_insert_with(|| ThreadTotals { worked_ms: 0, cost: 0., files: 0, project: t.project.as_str(), last_active: 0 });
+        e.worked_ms += (t.ended_at - t.started_at).max(0);
+        e.cost += t.cost;
+        e.files += t.files;
+        e.last_active = e.last_active.max(t.ended_at);
+    }
+    let best = |value: fn(&ThreadTotals) -> f64| {
+        per_thread
+            .iter()
+            .map(|(id, e)| (*id, e, value(e)))
+            .filter(|(_, _, v)| *v > 0.)
+            .max_by(|a, b| a.2.total_cmp(&b.2).then(b.0.cmp(&a.0)))
+            .map(|(id, e, v)| ThreadBest { thread: id, title: history.titles.get(&id).cloned(), project: project_name(e.project), at: e.last_active, value: v })
+    };
+    Bests {
+        longest: best(|e| e.worked_ms as f64),
+        priciest: best(|e| e.cost),
+        most_files: best(|e| e.files as f64),
+        biggest_day,
+    }
+}
+
 impl Stats {
     pub fn compute(history: &History, range: Range, now: DateTime<Local>) -> Stats {
         let today = now.date_naive();
@@ -307,10 +632,6 @@ impl Stats {
         let span_days = ((now_ms - start) / 86_400_000).max(1) as usize;
         let in_range: Vec<&Turn> = history.turns.iter().filter(|t| t.started_at >= start).collect();
         let unit = if in_range.iter().any(|t| t.rebuilt) { Unit::Turns } else { Unit::Tokens };
-        let weight = |t: &Turn| match unit {
-            Unit::Tokens => t.tokens.total(),
-            Unit::Turns => 1,
-        };
         let tokens_since = history
             .turns
             .iter()
@@ -329,216 +650,17 @@ impl Stats {
         let cost = in_range.iter().map(|t| t.cost).sum();
         let currency = history.turns.iter().rev().find_map(|t| t.currency.clone()).unwrap_or_else(|| "USD".into());
         let threads: HashSet<i64> = in_range.iter().filter_map(|t| t.thread).collect();
-        let projects: HashSet<&str> = in_range.iter().map(|t| t.project.as_str()).collect();
+        let projects_seen: HashSet<&str> = in_range.iter().map(|t| t.project.as_str()).collect();
         let active: HashSet<NaiveDate> = in_range.iter().map(|t| local(t.started_at).date_naive()).collect();
         let mut lengths: Vec<i64> = in_range.iter().map(|t| (t.ended_at - t.started_at).max(0)).collect();
         lengths.sort_unstable();
         let agent_ms = lengths.iter().sum();
         let median_turn_ms = lengths.get(lengths.len() / 2).copied().unwrap_or(0);
 
-        // By day, over everything: the year's grid, streaks and the biggest day.
-        // By day: tokens, turns, whether any turn was counted live, threads.
-        let mut by_day: HashMap<NaiveDate, (u64, u32, bool, HashSet<i64>, HashMap<&str, (u64, u32)>)> = HashMap::new();
-        for t in &history.turns {
-            let day = by_day.entry(local(t.started_at).date_naive()).or_default();
-            day.0 += t.tokens.total();
-            day.1 += 1;
-            day.2 |= !t.rebuilt;
-            day.3.extend(t.thread);
-            let p = day.4.entry(t.project.as_str()).or_default();
-            p.0 += t.tokens.total();
-            p.1 += 1;
-        }
-        let day = |date: NaiveDate| {
-            let Some((tokens, turns, counted, threads, projects)) = by_day.get(&date) else {
-                return Day { date, tokens: 0, turns: 0, counted: false, threads: 0, future: date > today, projects: Vec::new() };
-            };
-            let mut projects: Vec<(String, u64, u32)> = projects.iter().map(|(p, (n, k))| (p.to_string(), *n, *k)).collect();
-            projects.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)).then_with(|| a.0.cmp(&b.0)));
-            Day { date, tokens: *tokens, turns: *turns, counted: *counted, threads: threads.len() as u32, future: date > today, projects }
-        };
-        let end = today + Duration::days(6 - today.weekday().num_days_from_sunday() as i64);
-        let grid_start = end - Duration::days(53 * 7 - 1);
-        let heat: Vec<Day> = grid_start.iter_days().take(53 * 7).map(day).collect();
-        let steps = |mut counts: Vec<u64>| {
-            counts.sort_unstable();
-            let q = |f: f64| counts.get((counts.len().saturating_sub(1) as f64 * f) as usize).copied().unwrap_or(0);
-            [q(0.25), q(0.5), q(0.75)]
-        };
-        let heat_steps = steps(heat.iter().filter(|d| d.counted && d.tokens > 0).map(|d| d.tokens).collect());
-        let heat_turn_steps = steps(heat.iter().filter(|d| !d.counted && d.turns > 0).map(|d| d.turns as u64).collect());
-        let active_on = |d: NaiveDate| by_day.get(&d).is_some_and(|day| day.1 > 0);
-        // Today without anything yet doesn't break a streak: it's not over.
-        let mut streak = 0;
-        let mut d = if active_on(today) { today } else { today - Duration::days(1) };
-        while active_on(d) {
-            streak += 1;
-            d -= Duration::days(1);
-        }
-        let mut days: Vec<NaiveDate> = by_day.iter().filter(|(_, day)| day.1 > 0).map(|(d, _)| *d).collect();
-        days.sort_unstable();
-        let (mut longest_streak, mut run, mut prev) = (0u32, 0u32, None::<NaiveDate>);
-        for d in days {
-            run = if prev.is_some_and(|p| d - p == Duration::days(1)) { run + 1 } else { 1 };
-            longest_streak = longest_streak.max(run);
-            prev = Some(d);
-        }
-        let biggest_day = by_day.iter().max_by_key(|(d, day)| (day.0, std::cmp::Reverse(**d))).filter(|(_, day)| day.0 > 0).map(|(d, _)| day(*d));
-
-        let mut hours = [0u64; 24];
-        let mut weekdays = [0u64; 7];
-        for t in &in_range {
-            let at = local(t.started_at);
-            hours[at.hour() as usize] += weight(t);
-            weekdays[at.weekday().num_days_from_sunday() as usize] += weight(t);
-        }
-
-        // Spend: this month against last.
-        let month_start = today.with_day(1).unwrap_or(today);
-        let last_start = (month_start - Duration::days(1)).with_day(1).unwrap_or(month_start);
-        let days_in = |start: NaiveDate| {
-            let next = if start.month() == 12 { NaiveDate::from_ymd_opt(start.year() + 1, 1, 1) } else { NaiveDate::from_ymd_opt(start.year(), start.month() + 1, 1) };
-            next.map_or(30, |n| (n - start).num_days() as u32)
-        };
-        let mut this = vec![0.; today.day() as usize];
-        let mut last = vec![0.; days_in(last_start) as usize];
-        for t in &history.turns {
-            let d = local(t.ended_at).date_naive();
-            if d >= month_start && d <= today {
-                this[d.day0() as usize] += t.cost;
-            } else if d >= last_start && d < month_start {
-                last[d.day0() as usize] += t.cost;
-            }
-        }
-        let running = |v: &mut Vec<f64>| {
-            let mut sum = 0.;
-            for x in v.iter_mut() {
-                sum += *x;
-                *x = sum;
-            }
-        };
-        running(&mut this);
-        running(&mut last);
-        let first_day = first.map(local_date);
-        let from = first_day.filter(|d| *d >= month_start).map_or(0, |d| (d.day0() as usize).min(this.len().saturating_sub(1)));
-        let last = first_day.filter(|d| *d < month_start).map(|d| (last, if d >= last_start { d.day0() as usize } else { 0 }));
-        let spend = Spend {
-            this,
-            from,
-            last,
-            days: days_in(month_start),
-            month: month_start.format("%B").to_string(),
-            last_month: last_start.format("%B").to_string(),
-        };
-
-        // Projects, by tokens.
-        let mut by_project: HashMap<&str, (ProjectStat, HashSet<i64>)> = HashMap::new();
-        let thirty = today - Duration::days(29);
-        for t in &in_range {
-            let (p, threads) = by_project.entry(t.project.as_str()).or_insert_with(|| {
-                (ProjectStat { name: project_name(&t.project), path: t.project.clone(), daily: vec![0; 30], ..Default::default() }, HashSet::new())
-            });
-            p.tokens += t.tokens.total();
-            p.weight += weight(t);
-            p.turns += 1;
-            p.cost += t.cost;
-            p.last_active = p.last_active.max(t.ended_at);
-            threads.extend(t.thread);
-            let d = local(t.started_at).date_naive();
-            if d >= thirty && d <= today {
-                p.daily[(d - thirty).num_days() as usize] += weight(t);
-            }
-        }
-        let mut ranked: Vec<ProjectStat> = by_project
-            .into_values()
-            .map(|(mut p, threads)| {
-                p.threads = threads.len();
-                p
-            })
-            .collect();
-        ranked.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.name.cmp(&b.name)));
-        let top_project = ranked.first().map(|p| p.name.clone());
-        let rest: Vec<ProjectStat> = if ranked.len() > 6 { ranked.split_off(5) } else { Vec::new() };
-        let projects_rest = (!rest.is_empty()).then(|| {
-            let mut others = ProjectStat { name: format!("{} others", rest.len()), daily: vec![0; 30], ..Default::default() };
-            for p in &rest {
-                others.tokens += p.tokens;
-                others.weight += p.weight;
-                others.turns += p.turns;
-                others.cost += p.cost;
-                others.threads += p.threads;
-                others.last_active = others.last_active.max(p.last_active);
-                for (a, b) in others.daily.iter_mut().zip(&p.daily) {
-                    *a += b;
-                }
-            }
-            others
-        });
-
-        let mut models: HashMap<String, u64> = HashMap::new();
-        let mut tools: HashMap<&str, (u32, u32)> = HashMap::new();
-        let mut cache = Tokens::default();
-        let (mut allowed, mut denied) = (0, 0);
-        for t in &in_range {
-            for (m, n) in &t.models {
-                *models.entry(model_name(m)).or_default() += n.output;
-            }
-            for (kind, calls, d) in &t.tools {
-                let e = tools.entry(kind).or_default();
-                e.0 += calls;
-                e.1 += d;
-            }
-            cache.add(&t.tokens);
-            allowed += t.allowed;
-            denied += t.denied;
-        }
-        let mut models: Vec<(String, u64)> = models.into_iter().filter(|(_, n)| *n > 0).collect();
-        models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut tools: Vec<(String, u32, u32)> = tools.into_iter().map(|(k, (c, d))| (k.to_string(), c, d)).collect();
-        tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        // The last twelve weeks, Sunday to Saturday.
-        let week_start = today - Duration::days(today.weekday().num_days_from_sunday() as i64);
-        let weeks: Vec<Week> = (0..12)
-            .rev()
-            .map(|i| {
-                let start = week_start - Duration::weeks(i);
-                let within = |ms: i64| {
-                    let d = local(ms).date_naive();
-                    d >= start && d < start + Duration::weeks(1)
-                };
-                let readings = history.limits.iter().filter(|l| within(l.at));
-                let peak = readings.clone().filter(|l| l.window == "seven_day").filter_map(|l| l.used).fold(None, |m: Option<f64>, u| Some(m.map_or(u, |m| m.max(u))));
-                let hits = readings.filter(|l| l.window == "five_hour" && l.status == "rejected").map(|l| l.resets_at).collect::<HashSet<_>>().len() as u32;
-                let (adds, dels) = history.turns.iter().filter(|t| within(t.started_at)).fold((0, 0), |(a, d), t| (a + t.adds, d + t.dels));
-                Week { start, peak, hits, adds, dels }
-            })
-            .collect();
-
-        // Personal bests, over everything.
-        let mut per_thread: HashMap<i64, (i64, f64, u64, &str, i64)> = HashMap::new();
-        for t in &history.turns {
-            let Some(id) = t.thread else { continue };
-            let e = per_thread.entry(id).or_insert((0, 0., 0, t.project.as_str(), 0));
-            e.0 += (t.ended_at - t.started_at).max(0);
-            e.1 += t.cost;
-            e.2 += t.files;
-            e.4 = e.4.max(t.ended_at);
-        }
-        let best = |value: &dyn Fn(&(i64, f64, u64, &str, i64)) -> f64| {
-            per_thread
-                .iter()
-                .map(|(id, e)| (*id, e, value(e)))
-                .filter(|(_, _, v)| *v > 0.)
-                .max_by(|a, b| a.2.total_cmp(&b.2).then(b.0.cmp(&a.0)))
-                .map(|(id, e, v)| ThreadBest { thread: id, title: history.titles.get(&id).cloned(), project: project_name(e.3), at: e.4, value: v })
-        };
-        let bests = Bests {
-            longest: best(&|e| e.0 as f64),
-            priciest: best(&|e| e.1),
-            most_files: best(&|e| e.2 as f64),
-            biggest_day,
-        };
+        let calendar = calendar(&history.turns, today);
+        let (hours, weekdays) = rhythm(&in_range, unit);
+        let projects = projects(&in_range, unit, today);
+        let usage = usage(&in_range);
 
         Stats {
             range,
@@ -551,29 +673,29 @@ impl Stats {
             currency,
             turns: in_range.len(),
             threads: threads.len(),
-            projects: projects.len(),
+            projects: projects_seen.len(),
             active_days: active.len(),
             span_days,
             agent_ms,
             median_turn_ms,
-            allowed,
-            denied,
-            top_project,
-            heat,
-            heat_steps,
-            heat_turn_steps,
-            streak,
-            longest_streak,
+            allowed: usage.allowed,
+            denied: usage.denied,
+            top_project: projects.busiest,
+            heat: calendar.heat,
+            heat_steps: calendar.heat_steps,
+            heat_turn_steps: calendar.heat_turn_steps,
+            streak: calendar.streak,
+            longest_streak: calendar.longest_streak,
             hours,
             weekdays,
-            spend,
-            projects_top: ranked,
-            projects_rest,
-            models,
-            tools,
-            weeks,
-            cache,
-            bests,
+            spend: spend(&history.turns, first, today),
+            projects_top: projects.top,
+            projects_rest: projects.rest,
+            models: usage.models,
+            tools: usage.tools,
+            weeks: weeks(history, today),
+            cache: usage.cache,
+            bests: bests(history, calendar.biggest_day),
         }
     }
 
@@ -700,6 +822,22 @@ mod tests {
         assert_eq!(biggest.tokens, 4_000);
         assert!(biggest.projects.windows(2).all(|p| p[0].1 >= p[1].1), "busiest project first");
         assert_eq!(biggest.projects.iter().map(|p| p.1).sum::<u64>(), 4_000);
+    }
+
+    #[test]
+    fn splits_counts_into_quartiles() {
+        assert_eq!(quartiles(Vec::new()), [0, 0, 0]);
+        assert_eq!(quartiles(vec![8, 1, 4, 2, 6]), [2, 4, 6]);
+    }
+
+    #[test]
+    fn counts_streaks() {
+        let d = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        assert_eq!(longest_streak(vec![d(5), d(1), d(2), d(4), d(3), d(9), d(10)]), 5);
+        assert_eq!(longest_streak(Vec::new()), 0);
+        let active = [d(19), d(20), d(21)];
+        assert_eq!(current_streak(|x| active.contains(&x), d(22)), 3, "today isn't over");
+        assert_eq!(current_streak(|x| active.contains(&x), d(23)), 0);
     }
 
     #[test]
