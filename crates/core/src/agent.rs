@@ -1297,24 +1297,60 @@ fn translate_session(update: SessionUpdate) -> Option<Event> {
     })
 }
 
+/// How long the login shell may take to print its PATH. Startup files that
+/// wait on something (a prompt, tmux attaching, a slow version manager) would
+/// otherwise hold up every git command and agent that needs the PATH.
+const SHELL_PATH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The user's shell PATH. An app launched from the Dock gets a bare PATH that
-/// has neither `npx` nor anything a version manager installed.
+/// has neither `npx` nor anything a version manager installed. Worked out once;
+/// call [`warm_shell_path`] at startup so the UI thread never waits on it.
 pub fn shell_path() -> Option<String> {
     static PATH: OnceLock<Option<String>> = OnceLock::new();
     PATH.get_or_init(|| {
         let shell = std::env::var("SHELL").ok()?;
         // Markers fence the value off from whatever the shell's startup files print.
-        let output = std::process::Command::new(shell)
+        let mut child = std::process::Command::new(shell)
             .args(["-l", "-i", "-c", "printf '<<%s>>' \"$PATH\""])
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()
+            .spawn()
             .ok()?;
-        let printed = String::from_utf8_lossy(&output.stdout);
+        // Read on another thread, so a chatty startup file can't fill the pipe
+        // while this one waits.
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+            out
+        });
+        let started = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if started.elapsed() < SHELL_PATH_TIMEOUT => std::thread::sleep(std::time::Duration::from_millis(20)),
+                _ => {
+                    eprintln!("shell PATH: {} didn't finish in {SHELL_PATH_TIMEOUT:?}; using the app's PATH", std::env::var("SHELL").unwrap_or_default());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        let printed = reader.join().ok()?;
+        let printed = String::from_utf8_lossy(&printed);
         let path = printed.rsplit_once("<<")?.1.split_once(">>")?.0;
         (!path.is_empty()).then(|| path.to_string())
     })
     .clone()
+}
+
+/// Work out [`shell_path`] on a background thread.
+pub fn warm_shell_path() {
+    std::thread::spawn(|| {
+        shell_path();
+    });
 }
 
 #[cfg(test)]

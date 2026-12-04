@@ -81,6 +81,8 @@ fn main() {
         worktree_tool::serve(&args[1..]);
         return;
     }
+    // The login shell's PATH takes a moment; find it before anything needs it.
+    chat_core::agent::warm_shell_path();
     let app = Application::new().with_assets(icons::Assets);
     // Files opened with Chat from Finder (its Open With menu, or dropped on
     // the Dock icon) arrive here, before the app is up when they launched it.
