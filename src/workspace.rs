@@ -133,6 +133,9 @@ pub enum TabKind {
     Browser(usize),
     /// A repository's commit graph, by its root.
     Commits(PathBuf),
+    /// One file's change in a commit, from the commit graph: the repository's
+    /// root, the commit, and the file's path in it.
+    CommitDiff(PathBuf, String, PathBuf),
     /// A subagent's transcript, by the id of the current thread's call that started it.
     Subagent(String),
 }

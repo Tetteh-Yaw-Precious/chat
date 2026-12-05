@@ -1083,8 +1083,9 @@ impl Workspace {
             LineSource::Diff(path) => active == Some(&TabKind::Diff(path.clone())),
             LineSource::GitDiff(path, staged) => active == Some(&TabKind::GitDiff(path.clone(), *staged)),
             LineSource::Commit(root, sha, path) => {
-                active == Some(&TabKind::Commits(root.clone()))
-                    && self.histories.get(root).is_some_and(|h| h.selected.as_ref() == Some(sha) && h.file.as_ref() == Some(path))
+                active == Some(&TabKind::CommitDiff(root.clone(), sha.clone(), path.clone()))
+                    || active == Some(&TabKind::Commits(root.clone()))
+                        && self.histories.get(root).is_some_and(|h| h.selected.as_ref() == Some(sha) && h.file.as_ref() == Some(path))
             }
         }
     }
