@@ -19,6 +19,8 @@ pub enum Glyph {
     Play,
     ShieldCheck,
     Sparkle,
+    /// A message written for you: a speech bubble with a spark.
+    MessageSparkle,
     Gauge,
     CircleDashed,
     CircleDot,
@@ -79,7 +81,7 @@ const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 55] = [
+    pub const ALL: [Glyph; 56] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
@@ -93,6 +95,7 @@ impl Glyph {
         Self::Play,
         Self::ShieldCheck,
         Self::Sparkle,
+        Self::MessageSparkle,
         Self::Gauge,
         Self::CircleDashed,
         Self::CircleDot,
@@ -151,6 +154,7 @@ impl Glyph {
             Self::Play => "play.svg",
             Self::ShieldCheck => "shield-check.svg",
             Self::Sparkle => "sparkle.svg",
+            Self::MessageSparkle => "message-sparkle.svg",
             Self::Gauge => "gauge.svg",
             Self::CircleDashed => "circle-dashed.svg",
             Self::CircleDot => "circle-dot.svg",
@@ -243,6 +247,9 @@ fn svg(file: &str) -> Option<&'static str> {
         }
         "sparkle.svg" => {
             r#"<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>"#
+        }
+        "message-sparkle.svg" => {
+            r#"<path d="M11 17H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v6"/><path fill="currentColor" stroke-width="1" d="M18 13c.35 2.9 2.1 4.65 5 5c-2.9.35-4.65 2.1-5 5c-.35-2.9-2.1-4.65-5-5c2.9-.35 4.65-2.1 5-5z"/>"#
         }
         "gauge.svg" => r#"<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>"#,
         "circle-dashed.svg" => {

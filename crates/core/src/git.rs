@@ -81,6 +81,10 @@ pub struct Snapshot {
     /// The branch's upstream, if it tracks one, and how many commits it is ahead of it.
     pub upstream: Option<String>,
     pub ahead: usize,
+    /// How many of the upstream's commits the branch lacks, as of the last fetch.
+    pub behind: usize,
+    /// A merge, rebase or the like Git stopped partway through.
+    pub state: Option<InProgress>,
     /// The commit `HEAD` points at; `None` before the first commit.
     pub last_commit: Option<LastCommit>,
     /// Every checkout of the repository, the main one first.
@@ -91,6 +95,55 @@ pub struct Snapshot {
     pub local_branches: Vec<String>,
     /// Remote-tracking branches (`origin/main`), by name.
     pub remote_branches: Vec<String>,
+}
+/// Something Git stopped partway through, to be settled and continued, or aborted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InProgress {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+impl InProgress {
+    /// As a banner says it: "Merging".
+    pub fn doing(self) -> &'static str {
+        match self {
+            InProgress::Merge => "Merging",
+            InProgress::Rebase => "Rebasing",
+            InProgress::CherryPick => "Cherry-picking",
+            InProgress::Revert => "Reverting",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            InProgress::Merge => "merge",
+            InProgress::Rebase => "rebase",
+            InProgress::CherryPick => "cherry-pick",
+            InProgress::Revert => "revert",
+        }
+    }
+}
+/// What the files Git leaves in its folder say it is in the middle of.
+fn in_progress(git_dir: &Path) -> Option<InProgress> {
+    // A rebase replays by cherry-picking, so it is asked about first.
+    if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
+        Some(InProgress::Rebase)
+    } else if git_dir.join("MERGE_HEAD").exists() {
+        Some(InProgress::Merge)
+    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        Some(InProgress::CherryPick)
+    } else if git_dir.join("REVERT_HEAD").exists() {
+        Some(InProgress::Revert)
+    } else {
+        None
+    }
+}
+/// One side of a conflict: `Current` is what was checked out (above the
+/// `=======`), `Incoming` what was being brought in (below it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Current,
+    Incoming,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stash {
@@ -192,6 +245,13 @@ impl Snapshot {
     pub fn can_push(&self) -> bool {
         self.last_commit.is_some() && (self.upstream.is_none() || self.ahead > 0)
     }
+    /// Whether the upstream has commits to bring in, as of the last fetch.
+    pub fn can_pull(&self) -> bool {
+        self.upstream.is_some() && self.behind > 0
+    }
+    pub fn conflicts(&self) -> usize {
+        self.entries.iter().filter(|e| e.conflict()).count()
+    }
 }
 #[derive(Clone, Debug)]
 pub enum Diff {
@@ -203,6 +263,9 @@ pub enum Diff {
     Binary,
     /// Too large to show.
     Large,
+    /// A file with a conflict to settle: its text, markers and all, or `None`
+    /// when it isn't text or one side deleted it.
+    Conflict { text: Option<String> },
 }
 #[derive(Clone)]
 pub enum Operation {
@@ -211,6 +274,19 @@ pub enum Operation {
     Commit(String),
     /// Push the branch, setting its upstream on the first remote if it has none.
     Push,
+    /// Fetch every remote.
+    Fetch,
+    /// Bring the upstream's commits in: the way Git is configured to (a merge
+    /// when it isn't), or with `rebase` by replaying local commits on top.
+    Pull { rebase: bool },
+    /// Pull, then push.
+    Sync,
+    /// Settle conflicted files by taking one side of each whole.
+    TakeSide { paths: Vec<PathBuf>, side: Side },
+    /// Give up on what Git stopped in the middle of, going back to before it.
+    Abort(InProgress),
+    /// Carry on with it once its conflicts are settled.
+    Continue(InProgress),
     /// Fold what is staged into the last commit, with this message, taking
     /// `drop` out of it: their changes stay in the working tree.
     Amend { message: String, drop: Vec<PathBuf> },
@@ -261,7 +337,9 @@ fn checked(output: std::io::Result<Output>) -> Result<Vec<u8>, String> {
     if output.status.success() {
         Ok(output.stdout)
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        // A merge names its conflicts on stdout, and says little on stderr.
+        let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        Err([out.trim(), err.trim()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"))
     }
 }
 /// Runs with `paths` fed on stdin (`--pathspec-from-file`), so thousands of
@@ -300,10 +378,11 @@ struct Status {
     entries: Vec<Entry>,
     upstream: Option<String>,
     ahead: usize,
+    behind: usize,
 }
 fn parse_status(bytes: &[u8]) -> Status {
     let mut records = bytes.split(|b| *b == 0).filter(|r| !r.is_empty());
-    let (mut head, mut oid, mut upstream, mut ahead) = (None, None, None, 0);
+    let (mut head, mut oid, mut upstream, mut ahead, mut behind) = (None, None, None, 0, 0);
     let mut entries = Vec::new();
     while let Some(record) = records.next() {
         // Fields before the path: ordinary 8, renamed or copied 9, unmerged 10.
@@ -317,7 +396,9 @@ fn parse_status(bytes: &[u8]) -> Status {
                 } else if let Some(name) = text.strip_prefix("# branch.upstream ") {
                     upstream = Some(name.to_owned());
                 } else if let Some(ab) = text.strip_prefix("# branch.ab +") {
-                    ahead = ab.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                    // "+2 -1": two ahead, one behind.
+                    let mut counts = ab.split(" -").map(|n| n.trim().parse().unwrap_or(0));
+                    (ahead, behind) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
                 }
                 continue;
             }
@@ -359,7 +440,7 @@ fn parse_status(bytes: &[u8]) -> Status {
         Some("(detached)") | None => oid.map(|o| o.chars().take(7).collect()).unwrap_or_default(),
         Some(name) => name.to_owned(),
     };
-    Status { branch, entries, upstream, ahead }
+    Status { branch, entries, upstream, ahead, behind }
 }
 pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let dirs = run(folder, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
@@ -367,7 +448,7 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let (Some(root), Some(git_dir)) = (dirs.next().map(path), dirs.next().map(path)) else {
         return Err("Not a working tree.".into());
     };
-    let Status { branch, mut entries, upstream, ahead } = parse_status(&run(
+    let Status { branch, mut entries, upstream, ahead, behind } = parse_status(&run(
         &root,
         &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
     )?);
@@ -404,7 +485,8 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let worktrees = run(&root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
     let stashes = run(&root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"]).map(|out| parse_stashes(&out)).unwrap_or_default();
     let (local_branches, remote_branches) = branch_lists(&root);
-    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, last_commit, worktrees, stashes, local_branches, remote_branches })
+    let state = in_progress(&git_dir);
+    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, behind, state, last_commit, worktrees, stashes, local_branches, remote_branches })
 }
 /// Local branches, most recently committed to first, then remote-tracking ones by name.
 fn branch_lists(root: &Path) -> (Vec<String>, Vec<String>) {
@@ -551,6 +633,10 @@ pub fn changes_for_message(root: &Path, limit: usize) -> Result<String, String> 
 /// One side of a file's change: HEAD → index when `staged`, index → working tree
 /// otherwise, as the two texts.
 pub fn diff(root: &Path, entry: &Entry, staged: bool) -> Result<Diff, String> {
+    if entry.conflict() {
+        let text = std::fs::read(root.join(&entry.path)).ok().filter(|b| b.len() <= MAX_DIFF && !b.contains(&0));
+        return Ok(Diff::Conflict { text: text.and_then(|b| String::from_utf8(b).ok()) });
+    }
     // A rename's old side lives at its old path.
     let before_path = entry.original.as_deref().unwrap_or(&entry.path);
     let (old, new) = if staged {
@@ -674,6 +760,217 @@ pub fn fetch(root: &Path) -> Result<(), String> {
     // Never wait on a credential prompt nobody can see.
     cmd.env("GIT_TERMINAL_PROMPT", "0").args(["fetch", "--all", "--prune", "--tags"]);
     checked(cmd.output()).map(|_| ())
+}
+/// Fetch the branch's remote without being asked to, to learn whether it has
+/// moved: nothing is pruned, and nothing may come up asking for a password.
+pub fn fetch_quietly(root: &Path) -> Result<(), String> {
+    let mut cmd = command(root);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .args(["-c", "core.askPass=", "fetch", "--quiet"]);
+    checked(cmd.output()).map(|_| ())
+}
+/// How many files are left in conflict.
+pub fn conflicted(root: &Path) -> usize {
+    run(root, &["diff", "--name-only", "--diff-filter=U", "-z"]).map_or(0, |out| out.split(|b| *b == 0).filter(|p| !p.is_empty()).count())
+}
+/// A command that may merge, rebase or commit along the way: no prompt nobody
+/// can see, no editor for a message, and (as with stashes) every path as Git reads it.
+fn joining(root: &Path) -> Command {
+    let mut cmd = stash_command(root);
+    cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true");
+    cmd
+}
+fn push(root: &Path) -> Result<(), String> {
+    // Never wait on a credential prompt nobody can see.
+    let push = || {
+        let mut cmd = command(root);
+        cmd.env("GIT_TERMINAL_PROMPT", "0").arg("push");
+        cmd
+    };
+    if run(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok() {
+        checked(push().output())?;
+    } else {
+        let remotes = run(root, &["remote"])?;
+        let remotes = String::from_utf8_lossy(&remotes);
+        let remote = if remotes.lines().any(|r| r == "origin") { "origin" } else { remotes.lines().next().ok_or("No remote to push to.")? };
+        checked(push().args(["-u", remote, "HEAD"]).output())?;
+    }
+    Ok(())
+}
+fn pull(root: &Path, rebase: bool) -> Result<(), String> {
+    let set = |key: &str| run(root, &["config", "--get", key]).is_ok();
+    let mut cmd = joining(root);
+    cmd.arg("pull");
+    if rebase {
+        cmd.arg("--rebase");
+    } else if !set("pull.rebase") && !set("pull.ff") {
+        // Unconfigured, Git refuses to pick a way for branches that diverged: merge, its old default.
+        cmd.arg("--no-rebase");
+    }
+    checked(cmd.output()).map(|_| ())
+}
+/// Settle each conflicted path with one side's file: checked out and staged,
+/// or removed where that side had deleted it.
+fn take_side(root: &Path, paths: &[PathBuf], side: Side) -> Result<(), String> {
+    let stage = match side {
+        Side::Current => b'2',
+        Side::Incoming => b'3',
+    };
+    // `<mode> <object> <stage>\t<path>`, one record per side a path has.
+    let unmerged = run(root, &["ls-files", "--unmerged", "-z"])?;
+    let has: std::collections::HashSet<PathBuf> = unmerged
+        .split(|b| *b == 0)
+        .filter_map(|record| {
+            let tab = record.iter().position(|b| *b == b'\t')?;
+            (tab > 0 && record[tab - 1] == stage).then(|| path(&record[tab + 1..]))
+        })
+        .collect();
+    let (keep, gone): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| has.contains(p));
+    if !keep.is_empty() {
+        let mut cmd = command(root);
+        cmd.args(["checkout", if side == Side::Current { "--ours" } else { "--theirs" }]);
+        with_paths(cmd, &keep)?;
+        let mut cmd = command(root);
+        cmd.args(["add", "-A"]);
+        with_paths(cmd, &keep)?;
+    }
+    if !gone.is_empty() {
+        let mut cmd = command(root);
+        cmd.args(["rm", "-q", "-f", "--ignore-unmatch"]);
+        with_paths(cmd, &gone)?;
+    }
+    Ok(())
+}
+
+/// A stretch of a conflicted file where both sides changed, between its markers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictBlock {
+    pub current: String,
+    pub incoming: String,
+    /// What the markers call each side: `HEAD`, a branch, a commit.
+    pub current_name: String,
+    pub incoming_name: String,
+    /// The block as it stands in the file, markers included.
+    raw: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictPiece {
+    /// Lines both sides agree on.
+    Text(String),
+    Block(ConflictBlock),
+}
+/// What a block is settled with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Take {
+    Current,
+    Incoming,
+    /// The current side's lines, then the incoming ones.
+    Both,
+}
+impl ConflictBlock {
+    /// The block's lines as they stand in the file, markers included.
+    pub fn raw_lines(&self) -> impl Iterator<Item = &str> {
+        self.raw.split_inclusive('\n')
+    }
+}
+/// A conflicted file's text as the lines around its conflicts and the
+/// conflicts themselves. A block left unclosed is plain text.
+pub fn conflict_pieces(text: &str) -> Vec<ConflictPiece> {
+    #[derive(PartialEq)]
+    enum In {
+        Text,
+        Current,
+        Base,
+        Incoming,
+    }
+    let marker = |line: &str, mark: &str| line.strip_prefix(mark).map(|rest| rest.trim().to_owned()).filter(|_| line[mark.len()..].starts_with([' ', '\n', '\r']) || line.len() == mark.len());
+    let mut pieces = Vec::new();
+    let (mut plain, mut at) = (String::new(), In::Text);
+    let mut block = ConflictBlock { current: String::new(), incoming: String::new(), current_name: String::new(), incoming_name: String::new(), raw: String::new() };
+    for line in text.split_inclusive('\n') {
+        if at == In::Text {
+            if let Some(name) = marker(line, "<<<<<<<") {
+                block.current_name = name;
+                block.raw.push_str(line);
+                at = In::Current;
+            } else {
+                plain.push_str(line);
+            }
+            continue;
+        }
+        block.raw.push_str(line);
+        if at != In::Incoming && marker(line, "=======").is_some() {
+            at = In::Incoming;
+        } else if at == In::Current && marker(line, "|||||||").is_some() {
+            at = In::Base;
+        } else if at == In::Incoming && let Some(name) = marker(line, ">>>>>>>") {
+            block.incoming_name = name;
+            if !plain.is_empty() {
+                pieces.push(ConflictPiece::Text(std::mem::take(&mut plain)));
+            }
+            pieces.push(ConflictPiece::Block(std::mem::replace(
+                &mut block,
+                ConflictBlock { current: String::new(), incoming: String::new(), current_name: String::new(), incoming_name: String::new(), raw: String::new() },
+            )));
+            at = In::Text;
+        } else {
+            match at {
+                In::Current => block.current.push_str(line),
+                In::Incoming => block.incoming.push_str(line),
+                _ => {}
+            }
+        }
+    }
+    plain.push_str(&block.raw);
+    if !plain.is_empty() {
+        pieces.push(ConflictPiece::Text(plain));
+    }
+    pieces
+}
+/// `text` with its `index`th conflict settled, the others left standing.
+/// `None` when that block isn't `expected` anymore: the file changed since it was shown.
+pub fn resolve_conflict(text: &str, index: usize, expected: &ConflictBlock, take: Take) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let (mut n, mut found) = (0, false);
+    for piece in conflict_pieces(text) {
+        match piece {
+            ConflictPiece::Text(plain) => out.push_str(&plain),
+            ConflictPiece::Block(block) => {
+                if n == index {
+                    if &block != expected {
+                        return None;
+                    }
+                    found = true;
+                    match take {
+                        Take::Current => out.push_str(&block.current),
+                        Take::Incoming => out.push_str(&block.incoming),
+                        Take::Both => {
+                            out.push_str(&block.current);
+                            // A side that ended the file without a newline still gets its own line.
+                            if !block.current.is_empty() && !block.current.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push_str(&block.incoming);
+                        }
+                    }
+                } else {
+                    out.push_str(&block.raw);
+                }
+                n += 1;
+            }
+        }
+    }
+    found.then_some(out)
+}
+/// Settle one conflict in a file on disk, as it stands there now.
+pub fn resolve_conflict_in(file: &Path, index: usize, expected: &ConflictBlock, take: Take) -> Result<String, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+    let settled = resolve_conflict(&text, index, expected, take).ok_or("The file changed since this conflict was shown.")?;
+    std::fs::write(file, &settled).map_err(|e| e.to_string())?;
+    Ok(settled)
 }
 fn parse_log(text: &str) -> Vec<LogCommit> {
     text.split('\x1e')
@@ -993,21 +1290,24 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
         Operation::Commit(message) => {
             checked(command(root).arg("commit").arg("-m").arg(OsString::from(message)).output())?;
         }
-        Operation::Push => {
-            // Never wait on a credential prompt nobody can see.
-            let push = || {
-                let mut cmd = command(root);
-                cmd.env("GIT_TERMINAL_PROMPT", "0").arg("push");
-                cmd
-            };
-            if run(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok() {
-                checked(push().output())?;
-            } else {
-                let remotes = run(root, &["remote"])?;
-                let remotes = String::from_utf8_lossy(&remotes);
-                let remote = if remotes.lines().any(|r| r == "origin") { "origin" } else { remotes.lines().next().ok_or("No remote to push to.")? };
-                checked(push().args(["-u", remote, "HEAD"]).output())?;
-            }
+        Operation::Push => push(root)?,
+        Operation::Fetch => fetch(root)?,
+        Operation::Pull { rebase } => pull(root, rebase)?,
+        Operation::Sync => {
+            pull(root, false)?;
+            push(root)?;
+        }
+        Operation::TakeSide { paths, side } => take_side(root, &paths, side)?,
+        Operation::Abort(state) => {
+            checked(joining(root).args([state.name(), "--abort"]).output())?;
+        }
+        Operation::Continue(InProgress::Merge) => {
+            checked(joining(root).args(["commit", "--no-edit"]).output())?;
+        }
+        Operation::Continue(state) => {
+            // A commit whose changes are all upstream already has nothing left to replay.
+            let empty = state == InProgress::Rebase && conflicted(root) == 0 && run(root, &["diff", "--cached", "--quiet"]).is_ok();
+            checked(joining(root).args([state.name(), if empty { "--skip" } else { "--continue" }]).output())?;
         }
         Operation::Stash { staged_only } => {
             let mode = if staged_only { "--staged" } else { "--include-untracked" };
@@ -1707,6 +2007,156 @@ mod tests {
     fn status_reads_upstream_and_ahead() {
         let status = parse_status(b"# branch.oid abc\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -0\0");
         assert_eq!((status.upstream.as_deref(), status.ahead), (Some("origin/main"), 2));
+    }
+    #[test]
+    fn status_reads_behind() {
+        let status = parse_status(b"# branch.oid abc\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -13\0");
+        assert_eq!((status.ahead, status.behind), (2, 13));
+    }
+    #[test]
+    fn splits_and_settles_conflicts() {
+        let text = "top\n<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> origin/main\nmid\n<<<<<<< HEAD\na\n||||||| base\nold\n=======\nb\n>>>>>>> origin/main\nend\n";
+        let pieces = conflict_pieces(text);
+        let blocks: Vec<&ConflictBlock> = pieces.iter().filter_map(|p| if let ConflictPiece::Block(b) = p { Some(b) } else { None }).collect();
+        assert_eq!(pieces.len(), 5);
+        assert_eq!((blocks[0].current.as_str(), blocks[0].incoming.as_str()), ("mine\n", "theirs\n"));
+        assert_eq!((blocks[0].current_name.as_str(), blocks[0].incoming_name.as_str()), ("HEAD", "origin/main"));
+        assert_eq!((blocks[1].current.as_str(), blocks[1].incoming.as_str()), ("a\n", "b\n"), "the base isn't either side");
+        let one = resolve_conflict(text, 0, blocks[0], Take::Incoming).unwrap();
+        assert!(one.starts_with("top\ntheirs\nmid\n<<<<<<< HEAD\na\n"), "the other block stands");
+        let both = resolve_conflict(&one, 0, blocks[1], Take::Both).unwrap();
+        assert_eq!(both, "top\ntheirs\nmid\na\nb\nend\n");
+        assert_eq!(resolve_conflict(&one, 0, blocks[0], Take::Current), None, "a block that changed isn't touched");
+        // An unclosed block, or a line of equals signs, is only text.
+        let loose = "a\n=======\n<<<<<<< HEAD\nb\n";
+        assert_eq!(conflict_pieces(loose), vec![ConflictPiece::Text(loose.into())]);
+    }
+    /// A repository with a commit, pushed to a remote that a second clone
+    /// has since pushed `theirs` to (as file `a`, or another when `None`).
+    fn diverged(theirs: Option<&str>) -> (Repo, Repo) {
+        let r = Repo::new();
+        let remote = Repo::new();
+        // Not bare, but pushed to as if it were: nothing looks at its working tree.
+        run(&remote.0, &["config", "receive.denyCurrentBranch", "ignore"]).unwrap();
+        r.write("a", "base\n");
+        r.stage("a");
+        r.commit();
+        run(&r.0, &["remote", "add", "origin", remote.0.to_str().unwrap()]).unwrap();
+        // Whatever this machine's own Git is set to.
+        run(&r.0, &["config", "pull.rebase", "false"]).unwrap();
+        operate(&r.0, Operation::Push).unwrap();
+        let other = Repo::new();
+        let branch = snapshot(&r.0).unwrap().branch;
+        run(&other.0, &["remote", "add", "origin", remote.0.to_str().unwrap()]).unwrap();
+        run(&other.0, &["fetch", "-q", "origin"]).unwrap();
+        run(&other.0, &["switch", "-q", "-c", &branch, "--track", &format!("origin/{branch}")]).unwrap();
+        match theirs {
+            Some(text) => other.write("a", text),
+            None => other.write("b", "theirs\n"),
+        }
+        other.stage(if theirs.is_some() { "a" } else { "b" });
+        other.commit();
+        operate(&other.0, Operation::Push).unwrap();
+        drop(other);
+        (r, remote)
+    }
+    #[test]
+    fn pulls_what_a_fetch_found() {
+        let (r, _remote) = diverged(None);
+        assert_eq!(snapshot(&r.0).unwrap().behind, 0, "unknown until fetched");
+        fetch_quietly(&r.0).unwrap();
+        let s = snapshot(&r.0).unwrap();
+        assert!((s.ahead, s.behind) == (0, 1) && s.can_pull() && !s.can_push());
+        operate(&r.0, Operation::Pull { rebase: false }).unwrap();
+        let s = snapshot(&r.0).unwrap();
+        assert_eq!((s.ahead, s.behind), (0, 0));
+        assert!(r.0.join("b").exists());
+    }
+    #[test]
+    fn syncs_diverged_branches() {
+        for rebase in [false, true] {
+            let (r, _remote) = diverged(None);
+            r.write("c", "mine\n");
+            r.stage("c");
+            r.commit();
+            operate(&r.0, Operation::Fetch).unwrap();
+            let s = snapshot(&r.0).unwrap();
+            assert_eq!((s.ahead, s.behind), (1, 1));
+            if rebase {
+                operate(&r.0, Operation::Pull { rebase: true }).unwrap();
+                assert_eq!(snapshot(&r.0).unwrap().ahead, 1, "replayed on top, with no merge commit");
+                operate(&r.0, Operation::Push).unwrap();
+            } else {
+                operate(&r.0, Operation::Sync).unwrap();
+            }
+            let s = snapshot(&r.0).unwrap();
+            assert_eq!((s.ahead, s.behind, s.state), (0, 0, None));
+        }
+    }
+    #[test]
+    fn a_pull_stops_on_conflicts_to_settle() {
+        for side in [Side::Current, Side::Incoming] {
+            let (r, _remote) = diverged(Some("theirs\n"));
+            r.write("a", "mine\n");
+            r.stage("a");
+            r.commit();
+            let error = operate(&r.0, Operation::Pull { rebase: false }).unwrap_err();
+            assert!(error.contains("CONFLICT"), "{error}");
+            let s = snapshot(&r.0).unwrap();
+            assert_eq!((s.state, s.conflicts(), conflicted(&r.0)), (Some(InProgress::Merge), 1, 1));
+            let Diff::Conflict { text: Some(text) } = diff(&r.0, &s.entries[0], false).unwrap() else { panic!("a conflict") };
+            assert!(text.contains("<<<<<<<"));
+            operate(&r.0, Operation::TakeSide { paths: vec!["a".into()], side }).unwrap();
+            assert_eq!(snapshot(&r.0).unwrap().conflicts(), 0);
+            operate(&r.0, Operation::Continue(InProgress::Merge)).unwrap();
+            let s = snapshot(&r.0).unwrap();
+            assert_eq!((s.state, s.behind), (None, 0));
+            assert_eq!(std::fs::read_to_string(r.0.join("a")).unwrap(), if side == Side::Current { "mine\n" } else { "theirs\n" });
+        }
+    }
+    #[test]
+    fn aborts_and_continues_a_rebase() {
+        let (r, _remote) = diverged(Some("theirs\n"));
+        r.write("a", "mine\n");
+        r.stage("a");
+        r.commit();
+        assert!(operate(&r.0, Operation::Pull { rebase: true }).is_err());
+        assert_eq!(snapshot(&r.0).unwrap().state, Some(InProgress::Rebase));
+        operate(&r.0, Operation::Abort(InProgress::Rebase)).unwrap();
+        let s = snapshot(&r.0).unwrap();
+        assert_eq!((s.state, s.ahead, s.behind), (None, 1, 1));
+        assert_eq!(std::fs::read_to_string(r.0.join("a")).unwrap(), "mine\n");
+        // In a rebase the commit being replayed is the incoming side.
+        assert!(operate(&r.0, Operation::Pull { rebase: true }).is_err());
+        operate(&r.0, Operation::TakeSide { paths: vec!["a".into()], side: Side::Incoming }).unwrap();
+        operate(&r.0, Operation::Continue(InProgress::Rebase)).unwrap();
+        let s = snapshot(&r.0).unwrap();
+        assert_eq!((s.state, s.ahead, s.behind), (None, 1, 0));
+        assert_eq!(std::fs::read_to_string(r.0.join("a")).unwrap(), "mine\n");
+        // Taking the upstream's side leaves the commit empty: it is skipped.
+        let (r, _remote) = diverged(Some("theirs\n"));
+        r.write("a", "mine\n");
+        r.stage("a");
+        r.commit();
+        assert!(operate(&r.0, Operation::Pull { rebase: true }).is_err());
+        operate(&r.0, Operation::TakeSide { paths: vec!["a".into()], side: Side::Current }).unwrap();
+        operate(&r.0, Operation::Continue(InProgress::Rebase)).unwrap();
+        let s = snapshot(&r.0).unwrap();
+        assert_eq!((s.state, s.ahead, s.behind), (None, 0, 0));
+    }
+    #[test]
+    fn a_side_that_deleted_the_file_removes_it() {
+        let (r, _remote) = diverged(Some("theirs\n"));
+        run(&r.0, &["rm", "-q", "a"]).unwrap();
+        r.commit();
+        assert!(operate(&r.0, Operation::Pull { rebase: false }).is_err());
+        let s = snapshot(&r.0).unwrap();
+        assert_eq!(s.conflicts(), 1);
+        assert!(matches!(diff(&r.0, &s.entries[0], false).unwrap(), Diff::Conflict { .. }));
+        operate(&r.0, Operation::TakeSide { paths: vec!["a".into()], side: Side::Current }).unwrap();
+        assert!(snapshot(&r.0).unwrap().conflicts() == 0 && !r.0.join("a").exists());
+        operate(&r.0, Operation::Continue(InProgress::Merge)).unwrap();
+        assert_eq!(snapshot(&r.0).unwrap().state, None);
     }
     #[test]
     fn parses_stash_list() {

@@ -893,7 +893,7 @@ impl Workspace {
         match self.histories.get(root).and_then(|h| h.diffs.get(&(sha.to_owned(), path.to_path_buf()))) {
             Some(Ok(git::Diff::Text { old, new })) => self.diff_pane(key, source, old, new, window, cx),
             Some(Ok(git::Diff::Image { old, new })) => super::media::image_diff(colors, old.as_ref(), new.as_ref(), self.settings.image_diff_stacked),
-            Some(Ok(git::Diff::Binary)) => empty(colors, Glyph::FileDiff, "Binary file", "Its change can't be shown as text.").into_any_element(),
+            Some(Ok(git::Diff::Binary | git::Diff::Conflict { .. })) => empty(colors, Glyph::FileDiff, "Binary file", "Its change can't be shown as text.").into_any_element(),
             Some(Ok(git::Diff::Large)) => empty(colors, Glyph::FileDiff, "Large file", "This file is too large to diff here.").into_any_element(),
             Some(Err(error)) => empty(colors, Glyph::FileDiff, "No diff", error.clone()).into_any_element(),
             None => label(colors, "Loading diff…").p_3().into_any_element(),

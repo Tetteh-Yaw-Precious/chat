@@ -1486,6 +1486,84 @@ fn change_tabs_follow_staging(cx: &mut TestAppContext) {
     }
 }
 
+/// The push button turns to what the branch needs, and a pull that stops on
+/// a conflict is settled from the Changes page: a side picked for it, the
+/// file marked resolved, the merge continued, and the result pushed.
+#[gpui::test]
+fn syncs_and_settles_conflicts(cx: &mut TestAppContext) {
+    use crate::git::{ConflictPiece, Diff, InProgress, Operation, Take};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let base = project.parent().unwrap().to_path_buf();
+    let git = |dir: &Path, args: &[&str]| {
+        let mut all = vec!["git", "-c", "user.name=t", "-c", "user.email=t@t"];
+        all.extend(args);
+        sh(dir, &all)
+    };
+    // A remote the project pushed to, which someone else has since pushed a
+    // change to the line the project changes too.
+    let (remote, other) = (base.join("remote.git"), base.join("other"));
+    git(&base, &["init", "-q", "--bare", "remote.git"]);
+    git(&project, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&project, &["config", "pull.rebase", "false"]);
+    git(&project, &["push", "-q", "-u", "origin", "HEAD"]);
+    git(&base, &["clone", "-q", remote.to_str().unwrap(), "other"]);
+    std::fs::write(other.join("src/util.rs"), UTIL.replace("x * 2", "x + x")).unwrap();
+    git(&other, &["commit", "-qam", "theirs"]);
+    git(&other, &["push", "-q"]);
+    let util = project.join("src/util.rs");
+    std::fs::write(&util, UTIL.replace("x * 2", "2 * x")).unwrap();
+    git(&project, &["commit", "-qm", "mine", "src/util.rs"]);
+
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.side_open = true;
+        s.side = super::Side::Changes;
+        s.window_active = true;
+        s.refresh_git(cx);
+    });
+    let press = |d: &mut Driver, what: &'static str| {
+        let at = d.cx.debug_bounds(what).unwrap_or_else(|| panic!("{what} is drawn")).center();
+        d.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        d.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        d.settle();
+    };
+    let git_is = |d: &mut Driver, f: &dyn Fn(&crate::git::Snapshot) -> bool| d.read(|s| !s.git_busy && s.git_snapshot().is_some_and(f));
+    // Nobody asked for a fetch: the button learns of their commit by itself, and offers to sync.
+    d.wait("a fetch to find their commit", 30, |d| git_is(d, &|g| (g.ahead, g.behind) == (1, 1)));
+    press(&mut d, "git-sync");
+    d.wait("the pull to stop on the conflict", 30, |d| git_is(d, &|g| g.state == Some(InProgress::Merge) && g.conflicts() == 1));
+    assert!(d.read(|s| s.toast.is_some() && s.side == super::Side::Changes));
+
+    // The conflicted file opens as its conflicts, each with both sides.
+    let opened = util.clone();
+    d.act(move |s, cx| s.open(TabKind::GitDiff(opened, false), cx));
+    let key = (util.clone(), false);
+    d.wait("the conflict", 30, |d| d.read(|s| matches!(s.git_diffs.get(&key), Some(Ok(Diff::Conflict { text: Some(_) })))));
+    let block = d.read(|s| {
+        let Some(Ok(Diff::Conflict { text: Some(text) })) = s.git_diffs.get(&key) else { unreachable!() };
+        crate::git::conflict_pieces(text).into_iter().find_map(|p| if let ConflictPiece::Block(b) = p { Some(b) } else { None }).unwrap()
+    });
+    assert_eq!((block.current.trim(), block.incoming.trim()), ("2 * x", "x + x"));
+    let file = util.clone();
+    d.act(move |s, cx| s.settle_conflict(file, 0, block, Take::Incoming, cx));
+    d.wait("their side to be written", 30, |_| std::fs::read_to_string(&util).unwrap() == UTIL.replace("x * 2", "x + x"));
+    d.wait("the view to follow", 30, |d| d.read(|s| matches!(s.git_diffs.get(&key), Some(Ok(Diff::Conflict { text: Some(t) })) if !t.contains("<<<<<<<"))));
+    d.wait("git to be free", 30, |d| git_is(d, &|_| true));
+    let file = util.clone();
+    d.act(move |s, cx| s.settle_file(&file, None, cx));
+    d.wait("the file to be resolved", 30, |d| git_is(d, &|g| g.conflicts() == 0 && g.state == Some(InProgress::Merge)));
+    d.act(|s, cx| s.git_operation(Operation::Continue(InProgress::Merge), cx));
+    d.wait("the merge to finish", 30, |d| git_is(d, &|g| g.state.is_none() && (g.ahead, g.behind) == (2, 0)));
+    // With nothing left to pull, the same button pushes. The toast floats over it until it goes.
+    d.act(|s, cx| s.dismiss_toast(cx));
+    press(&mut d, "git-sync");
+    d.wait("the push", 30, |d| git_is(d, &|g| (g.ahead, g.behind) == (0, 0)));
+    assert!(d.read(|s| s.git_errors.len() == 1), "only the stopped pull left output behind");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// The agent's questions show as a card: a choice is picked, the "Other" box
 /// takes typing, and Submit sends both back, after which the card shows them.
 #[gpui::test]

@@ -408,6 +408,9 @@ pub struct Workspace {
     discard_armed: Option<bool>,
     /// The commit button amends the last commit instead.
     amend: bool,
+    /// When each repository's remote was last fetched unasked, and whether one is being fetched now.
+    git_fetched: HashMap<PathBuf, std::time::Instant>,
+    git_fetching: bool,
     /// Files of the last commit unticked while amending, to take out of it.
     amend_drop: HashSet<PathBuf>,
     /// The repository the Changes page shows, when a project spans several folders.
@@ -519,6 +522,9 @@ pub struct Workspace {
 enum GitRunning {
     Commit,
     Push,
+    Pull,
+    Sync,
+    Fetch,
     Undo,
     Stash,
     Branch,
@@ -694,6 +700,8 @@ impl Workspace {
             stash_drop_armed: None,
             discard_armed: None,
             amend: false,
+            git_fetched: HashMap::new(),
+            git_fetching: false,
             amend_drop: HashSet::new(),
             git_repo: None,
             selection: Rc::default(),
