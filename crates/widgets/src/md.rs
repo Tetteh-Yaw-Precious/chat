@@ -690,7 +690,7 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
                         .text_color(rgb(colors.code))
                         // Lines keep their full width, so long ones scroll rather than clip.
                         .child(col().flex_shrink_0().p(px(10.)).children(lines.into_iter().enumerate().map(|(n, line)| {
-                            let marks = styles.as_ref().and_then(|s| s.line(colors.dark, n)).cloned().unwrap_or_default();
+                            let marks = styles.as_ref().and_then(|s| s.line(colors.dark, n)).unwrap_or_default();
                             let styled = StyledText::new(line.clone()).with_highlights(marks);
                             let layout = styled.layout().clone();
                             div().whitespace_nowrap().min_h(px(4.)).child(cx.selectable(layout, line, styled.into_any_element()))

@@ -663,7 +663,7 @@ impl Workspace {
     fn font_preview(&self, colors: Palette) -> Div {
         let styles = syntax::cached("rust", SAMPLE);
         let code = syntax::lines(SAMPLE).into_iter().enumerate().map(|(n, line)| {
-            let marks = styles.as_ref().and_then(|s| s.line(colors.dark, n)).cloned().unwrap_or_default();
+            let marks = styles.as_ref().and_then(|s| s.line(colors.dark, n)).unwrap_or_default();
             div().whitespace_nowrap().child(StyledText::new(line).with_highlights(marks))
         });
         col()

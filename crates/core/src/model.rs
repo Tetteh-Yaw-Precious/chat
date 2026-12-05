@@ -959,6 +959,16 @@ impl Thread {
     pub fn changes(&self) -> Vec<Change> {
         changes_in(&self.blocks)
     }
+
+    /// The two sides of one file's change, as `changes` has them: the text
+    /// before the first finished edit and after the last. Nothing is counted,
+    /// so a view can ask on every frame.
+    pub fn change_sides(&self, path: &Path) -> Option<(Option<String>, String)> {
+        let mut edits = tools(&self.blocks).into_iter().filter(|t| t.status == Status::Done).flat_map(|t| &t.diffs).filter(|d| d.path == path);
+        let first = edits.next()?;
+        let last = edits.last().unwrap_or(first);
+        Some((first.old.clone(), last.new.clone()))
+    }
 }
 
 /// Every file finished edits in `blocks` touched, in the order first touched.
@@ -1411,6 +1421,8 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!((changes[0].old.as_deref(), changes[0].new.as_str()), (Some("a\nb\n"), "a\nB\nc\n"));
         assert_eq!((changes[0].adds, changes[0].dels), (2, 1));
+        assert_eq!(t.change_sides(&changes[0].path), Some((Some("a\nb\n".into()), "a\nB\nc\n".into())));
+        assert_eq!(t.change_sides(Path::new("/nowhere")), None);
     }
 
     #[test]

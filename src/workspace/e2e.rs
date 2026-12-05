@@ -3,7 +3,7 @@
 //! with tabs, a non-ASCII name and an uncommitted change. Runs only where
 //! rust-analyzer is installed.
 // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
-use super::panes::{LineKind, LineSource, diff_lines};
+use super::panes::{LineKind, LineSource};
 use super::{TabKind, Workspace, lsp};
 use gpui::{AppContext as _, Context, Entity, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 use std::{
@@ -193,8 +193,7 @@ impl Driver<'_> {
         let source = source.clone();
         let needle = needle.to_string();
         self.read(move |s| {
-            let (old, new) = s.diff_sides(&source).expect("diff loaded");
-            diff_lines(&old, &new).iter().position(|l| l.kind == kind && l.text.contains(&needle)).expect("row in diff")
+            s.diff_rows(&source).expect("diff loaded").lines.iter().position(|l| l.kind == kind && l.text.contains(&needle)).expect("row in diff")
         })
     }
 }
@@ -1399,6 +1398,45 @@ fn selects_text_in_code_panes(cx: &mut TestAppContext) {
     d.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     d.settle();
     assert_eq!(selected(&mut d).as_deref(), Some("\tlet again = util::twice(total);"));
+}
+
+/// A long diff draws only the rows in view, wherever it's scrolled to, and
+/// gets its colours without anyone waiting on them.
+#[gpui::test]
+fn long_diffs_draw_only_what_shows(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let long = project.join("src/long.rs");
+    std::fs::write(&long, (0..3000).map(|n| format!("pub fn f{n}() -> usize {{ {n} }}\n")).collect::<String>()).unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let diff = LineSource::GitDiff(long.clone(), false);
+    let opened = long.clone();
+    d.wait("the new file in Git's status", 30, |d| {
+        let opened = opened.clone();
+        d.act(move |s, cx| s.open(TabKind::GitDiff(opened, false), cx));
+        d.read(|s| s.diff_sides(&diff).is_some())
+    });
+    d.wait("the diff's colours", 30, |d| d.read(|s| s.diff_coloured(&diff)));
+    assert_eq!(d.read(|s| s.diff_rows(&diff).map(|rows| (rows.lines.len(), rows.adds, rows.dels))), Some((3001, 3000, 0)));
+    let drawn = |d: &mut Driver, row: usize| d.cx.debug_bounds(Box::leak(format!("code:{row}").into_boxed_str())).is_some();
+    assert!(drawn(&mut d, 1) && !drawn(&mut d, 1500) && !drawn(&mut d, 3000), "only the top shows at first");
+
+    // Scrolled to the end, the last rows are the ones drawn, where they belong.
+    let at = d.point(5, 4);
+    d.cx.simulate_mouse_move(at, None, Modifiers::none());
+    d.cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1e6))), ..Default::default() });
+    d.settle();
+    // (Rows drawn on an earlier frame stay known to the test window, so only
+    // rows never drawn can be told apart.)
+    assert!(drawn(&mut d, 3000) && !drawn(&mut d, 1500), "the end shows once scrolled there");
+    let last = d.cx.debug_bounds("code:3000").unwrap();
+    let window = d.cx.update(|window, _| window.viewport_size());
+    assert!(last.bottom() <= window.height && last.top() > px(0.), "the last row sits in the window: {last:?}");
+    // And part of the way back, rows from the middle.
+    d.cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(30000.))), ..Default::default() });
+    d.settle();
+    assert!((1400..1700).any(|row| drawn(&mut d, row)) && !drawn(&mut d, 700) && !drawn(&mut d, 2300), "the middle shows, and nothing far from it");
 }
 
 /// The agent's questions show as a card: a choice is picked, the "Other" box

@@ -256,6 +256,8 @@ pub struct Workspace {
     cursor_line: HashMap<panes::LineSource, usize>,
     /// Blame for each diff pane's two sides, read in the background.
     diff_blame: RefCell<HashMap<panes::LineSource, panes::DiffBlame>>,
+    /// Each diff pane's rows and syntax, worked out in the background.
+    diff_models: RefCell<HashMap<panes::LineSource, panes::DiffModel>>,
     /// Each repository's commit graph, by root, once its tab has been opened.
     histories: HashMap<PathBuf, history::History>,
     /// The card over a hovered blame note.
@@ -275,6 +277,8 @@ pub struct Workspace {
     browsers: browser::Browsers,
     /// Each project's prototyping canvases, by its folder, re-read as agents make them.
     prototypes: HashMap<Option<PathBuf>, Vec<browser::CanvasEntry>>,
+    /// Dev servers each thread's agent started, by thread id, read while the Context panel shows.
+    thread_servers: HashMap<usize, Vec<dev_servers::DevServer>>,
     /// The browser tab each thread's agent works in, by thread id.
     agent_browsers: HashMap<usize, usize>,
     /// Projects not showing, by index, as they were left.
@@ -600,6 +604,7 @@ impl Workspace {
             hunks_open: HashMap::new(),
             cursor_line: HashMap::new(),
             diff_blame: RefCell::new(HashMap::new()),
+            diff_models: RefCell::new(HashMap::new()),
             histories: HashMap::new(),
             blame_cards: Default::default(),
             history_search,
@@ -610,6 +615,7 @@ impl Workspace {
             browsers: HashMap::new(),
             agent_browsers: HashMap::new(),
             prototypes: HashMap::new(),
+            thread_servers: HashMap::new(),
             views: HashMap::new(),
             thread_search,
             thread_find,
@@ -776,6 +782,7 @@ impl Workspace {
         // Before any agent starts, so each one is offered the worktree tool.
         workspace.listen_for_worktrees(cx);
         workspace.watch_prototypes(cx);
+        workspace.watch_thread_servers(cx);
         // Reopen where things were left: the project's latest thread.
         if workspace.current_project().threads.is_empty() {
             workspace.start_thread(cx);
@@ -1217,7 +1224,8 @@ impl Workspace {
         // Capture the latest choices before clearing the controls for reconnect.
         t.picks = t.current_picks();
         let tool = crate::worktree_tool::socket().map(|s| crate::worktree_tool::args(s, t.id, &roots));
-        let (commands, mut events, run) = agent::connect(spec, cwd, extra, t.session_id.clone(), t.picks.clone(), tool);
+        let tag = side::thread_tag(t.id);
+        let (commands, mut events, run) = agent::connect(spec, cwd, extra, t.session_id.clone(), t.picks.clone(), tool, Some(tag));
         let driver = cx.background_executor().spawn(run);
         let listener = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {

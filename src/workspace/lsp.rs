@@ -1,7 +1,7 @@
 //! The workspace's language servers: one per server and project root, started
 //! the first time a file it serves opens in a tab and kept while the app runs.
 //! Open files are sent as they are on disk and sent again when they change there.
-use super::panes::{LineKind, LineSource, diff_lines};
+use super::panes::{LineKind, LineSource};
 use super::symbols::{ServerMarks, SymbolMark, word_at};
 use super::*;
 use crate::lsp::{self, Client, Encoding, Incoming, Server, ServerSpec, Status, position};
@@ -600,8 +600,9 @@ impl Workspace {
                 (file.text == doc).then_some(row)?
             }
             LineSource::Diff(_) | LineSource::GitDiff(..) | LineSource::Commit(..) => {
-                let (old, new) = self.diff_sides(source)?;
-                let shown_line = diff_lines(&old, &new).into_iter().nth(row)?;
+                let (_, new) = self.diff_sides(source)?;
+                let rows = self.diff_rows(source)?;
+                let shown_line = rows.lines.get(row)?;
                 let n = shown_line.new.filter(|_| shown_line.kind != LineKind::Del)?;
                 position::line_map(&new, doc).get(n - 1).copied().flatten()?
             }
@@ -618,8 +619,7 @@ impl Workspace {
                 _ => None,
             },
             _ => {
-                let (old, new) = self.diff_sides(source)?;
-                diff_lines(&old, &new).into_iter().nth(row).map(|l| l.text.into())
+self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
             }
         }
     }
@@ -686,9 +686,9 @@ impl Workspace {
         match source {
             LineSource::File(_) => {}
             _ => {
-                let (old, new) = self.diff_sides(source)?;
+                let (_, new) = self.diff_sides(source)?;
                 let map = position::line_map(&new, doc);
-                for (row, line) in diff_lines(&old, &new).iter().enumerate() {
+                for (row, line) in self.diff_rows(source)?.lines.iter().enumerate() {
                     match line.new.filter(|_| line.kind != LineKind::Del).and_then(|n| map.get(n - 1).copied().flatten()) {
                         Some(k) => rows_of.entry(k).or_default().push(row),
                         None if line.kind != LineKind::Hunk => {
@@ -1131,7 +1131,7 @@ impl Workspace {
                                     .text_size(px(crate::theme::mono_size()))
                                     .text_color(rgb(colors.code))
                                     .children(lines.into_iter().enumerate().map(|(i, line)| {
-                                        let styles = marks.as_ref().and_then(|m| m.line(colors.dark, i)).cloned().unwrap_or_default();
+                                        let styles = marks.as_ref().and_then(|m| m.line(colors.dark, i)).unwrap_or_default();
                                         let styled = StyledText::new(line.clone()).with_highlights(styles);
                                         let layout = styled.layout().clone();
                                         div().min_h(px(4.)).child(select::selectable(&selection, (n, i), layout, line, styled.into_any_element(), tint))

@@ -558,7 +558,6 @@ impl Workspace {
                             .as_ref()
                             .and_then(|h| h.line(colors.dark, at_line))
                             .filter(|marks| marks.iter().all(|(r, _)| r.end <= text.len() && text.is_char_boundary(r.end)))
-                            .cloned()
                             .unwrap_or_default();
                         let toggle = BarToggle { this: this.clone(), path: path.clone(), hunk, open: true };
                         row()

@@ -3,6 +3,7 @@ use super::ui::*;
 use super::*;
 use crate::icons::Glyph;
 use gpui_component::{ActiveTheme, Icon, IconName, scroll::ScrollableElement};
+use std::sync::Arc;
 
 /// A diff row: 20px, or the editor's line where its size needs more.
 fn line_h() -> f32 {
@@ -26,6 +27,127 @@ pub(super) struct DiffLine {
     pub old: Option<usize>,
     pub new: Option<usize>,
     pub text: String,
+}
+
+/// What the bar beside a run of changed lines says of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bar {
+    Added,
+    Removed,
+    Replaced,
+}
+
+/// The quiet gap drawn between two hunks.
+const GAP: f32 = 14.;
+/// Rows drawn past each edge of what shows, so a scroll lands on drawn rows.
+const OVERSCAN: usize = 12;
+
+/// A diff's rows (`diff_lines`) and everything about them that takes reading
+/// them all: worked out once, off the UI thread, and drawn from on every frame.
+pub(super) struct DiffRows {
+    pub lines: Vec<DiffLine>,
+    /// Each run of changed lines' bar, by row.
+    bars: Vec<Option<Bar>>,
+    /// The indent step in columns, and each row's count of indent guides.
+    unit: usize,
+    levels: Vec<u16>,
+    /// The longest line, in characters, and the widest line number, in digits.
+    longest: usize,
+    digits: usize,
+    /// How many hunk headers come before each row, and before the end.
+    hunks_before: Vec<u32>,
+    pub adds: usize,
+    pub dels: usize,
+}
+
+impl DiffRows {
+    pub(super) fn new(old: &str, new: &str, tab: usize) -> Self {
+        let lines = diff_lines(old, new, tab);
+        // Each run of changed lines gets one bar: added, removed, or replaced
+        // when it holds both.
+        let mut bars = vec![None; lines.len()];
+        let mut i = 0;
+        while i < lines.len() {
+            if matches!(lines[i].kind, LineKind::Add | LineKind::Del) {
+                let start = i;
+                while i < lines.len() && matches!(lines[i].kind, LineKind::Add | LineKind::Del) {
+                    i += 1;
+                }
+                let run = &lines[start..i];
+                let adds = run.iter().any(|l| l.kind == LineKind::Add);
+                let dels = run.iter().any(|l| l.kind == LineKind::Del);
+                bars[start..i].fill(Some(match (adds, dels) {
+                    (true, true) => Bar::Replaced,
+                    (true, false) => Bar::Added,
+                    _ => Bar::Removed,
+                }));
+            } else {
+                i += 1;
+            }
+        }
+        let (unit, levels) = syntax::indent_guides(&lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>());
+        let mut hunks_before = Vec::with_capacity(lines.len() + 1);
+        let mut hunks = 0;
+        for line in &lines {
+            hunks_before.push(hunks);
+            hunks += u32::from(line.kind == LineKind::Hunk);
+        }
+        hunks_before.push(hunks);
+        Self {
+            bars,
+            unit,
+            levels,
+            longest: lines.iter().map(|l| l.text.chars().count()).max().unwrap_or(0),
+            digits: lines.iter().filter_map(|l| l.new.or(l.old)).max().unwrap_or(1).to_string().len(),
+            hunks_before,
+            adds: lines.iter().filter(|l| l.kind == LineKind::Add).count(),
+            dels: lines.iter().filter(|l| l.kind == LineKind::Del).count(),
+            lines,
+        }
+    }
+
+    /// How far down row `n` starts (or, for the row count, where the rows end)
+    /// with lines `line` tall. A hunk header draws as a gap, and the first as
+    /// nothing.
+    fn top(&self, n: usize, line: f32) -> f32 {
+        let hunks = self.hunks_before[n] as usize;
+        (n - hunks) as f32 * line + hunks.saturating_sub(1) as f32 * GAP
+    }
+
+    /// The rows to draw for what shows between `from` and `to` down the view.
+    fn showing(&self, from: f32, to: f32, line: f32) -> std::ops::Range<usize> {
+        let count = self.lines.len();
+        let search = |past: &dyn Fn(usize) -> bool| {
+            let (mut low, mut high) = (0, count);
+            while low < high {
+                let mid = (low + high) / 2;
+                if past(mid) { low = mid + 1 } else { high = mid }
+            }
+            low
+        };
+        let first = search(&|n| self.top(n + 1, line) <= from);
+        let last = search(&|n| self.top(n, line) < to);
+        first.saturating_sub(OVERSCAN)..(last + OVERSCAN).min(count)
+    }
+}
+
+/// What a diff pane draws: its rows, and each side's syntax once it's read.
+#[derive(Clone)]
+pub(super) struct DiffShown {
+    pub rows: Rc<DiffRows>,
+    before: Option<Rc<syntax::Highlights>>,
+    after: Option<Rc<syntax::Highlights>>,
+}
+
+/// A diff pane's two texts and what was worked out from them. While newer
+/// texts are being read, what was drawn for the last ones stays up.
+pub(super) struct DiffModel {
+    old: Arc<str>,
+    new: Arc<str>,
+    tab: usize,
+    shown: Option<DiffShown>,
+    /// Whether `shown` is of these texts, not ones before them.
+    fresh: bool,
 }
 
 /// Blame for both sides of a diff pane, and which texts it was read for.
@@ -202,7 +324,8 @@ fn diff_span(lines: &[DiffLine]) -> Option<(usize, usize)> {
 }
 
 /// A unified diff of two texts, hunk by hunk.
-pub(super) fn diff_lines(old: &str, new: &str) -> Vec<DiffLine> {
+/// Tabs are drawn `tab` columns wide.
+pub(super) fn diff_lines(old: &str, new: &str, tab: usize) -> Vec<DiffLine> {
     use similar::ChangeTag;
     let diff = similar::TextDiff::from_lines(old, new);
     let mut lines = Vec::new();
@@ -226,7 +349,7 @@ pub(super) fn diff_lines(old: &str, new: &str) -> Vec<DiffLine> {
                 },
                 old: change.old_index().map(|i| i + 1),
                 new: change.new_index().map(|i| i + 1),
-                text: syntax::expand_tabs(change.value().trim_end_matches(['\n', '\r'])),
+                text: syntax::expand_tabs_to(change.value().trim_end_matches(['\n', '\r']), tab),
             });
         }
     }
@@ -266,69 +389,48 @@ pub(super) fn pane_header(colors: Palette, glyph: impl Into<Icon>, path: &str, t
 /// A file's change drawn as Zed draws one: hunks of the new file with the removed
 /// lines among them, a coloured bar down the gutter beside each change, line
 /// numbers, syntax colours, and a quiet gap between hunks instead of `@@` lines.
-/// Returns the rows, the longest line in characters, and the gutter's width.
+/// Only the rows showing between `visible.0` and `visible.1` down the view are
+/// drawn, with room left for the rest. Returns the rows, the longest line in
+/// characters, and the gutter's width.
 #[allow(clippy::too_many_arguments)]
 fn diff_body(
     colors: Palette,
-    name: &str,
-    old: &str,
-    new: &str,
+    shown: &DiffShown,
+    visible: (f32, f32),
     offset: Pixels,
     select: Option<Select>,
     decor: Decor,
     code_text: &select::Shared,
     cursor: Option<Cursor>,
     window: &Window,
-) -> Option<(Div, usize, f32)> {
-    let (before, after) = (syntax::cached(name, old), syntax::cached(name, new));
-    let lines = diff_lines(old, new);
-    if lines.is_empty() {
-        return None;
-    }
-    let longest = lines.iter().map(|l| l.text.chars().count()).max().unwrap_or(0);
-    // Each run of changed lines gets one bar colour: green for only added,
-    // red for only removed, amber when lines were replaced.
-    let mut bars = vec![None; lines.len()];
-    let mut i = 0;
-    while i < lines.len() {
-        if matches!(lines[i].kind, LineKind::Add | LineKind::Del) {
-            let start = i;
-            while i < lines.len() && matches!(lines[i].kind, LineKind::Add | LineKind::Del) {
-                i += 1;
-            }
-            let run = &lines[start..i];
-            let adds = run.iter().any(|l| l.kind == LineKind::Add);
-            let dels = run.iter().any(|l| l.kind == LineKind::Del);
-            let hue = match (adds, dels) {
-                (true, true) => colors.amber,
-                (true, false) => colors.green,
-                _ => colors.red,
-            };
-            bars[start..i].fill(Some(hue));
-        } else {
-            i += 1;
-        }
-    }
-    let (unit, levels) = syntax::indent_guides(&lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>());
-    let guides = Guides::new(colors, window, unit);
-    let width = lines.iter().filter_map(|l| l.new.or(l.old)).max().unwrap_or(1).to_string().len() as f32 * 8. + 20.;
-    let mut rows = col().w_full().pb_4().editor_font();
-    for (n, line) in lines.into_iter().enumerate() {
+) -> (Div, usize, f32) {
+    let model = &*shown.rows;
+    let (count, line_h) = (model.lines.len(), line_h());
+    let hue = |bar| match bar {
+        Bar::Added => colors.green,
+        Bar::Removed => colors.red,
+        Bar::Replaced => colors.amber,
+    };
+    let guides = Guides::new(colors, window, model.unit);
+    let width = model.digits as f32 * 8. + 20.;
+    let range = model.showing(visible.0, visible.1, line_h);
+    let mut rows = col().w_full().pb_4().editor_font().child(div().h(px(model.top(range.start, line_h))));
+    for n in range.clone() {
+        let line = &model.lines[n];
         if line.kind == LineKind::Hunk {
             if n > 0 {
-                rows = rows.child(div().h(px(14.)).bg(rgb(colors.chrome)).border_y_1().border_color(rgb(colors.row_border)));
+                rows = rows.child(div().h(px(GAP)).bg(rgb(colors.chrome)).border_y_1().border_color(rgb(colors.row_border)));
             }
             continue;
         }
         let side = match line.kind {
-            LineKind::Del => before.as_ref().zip(line.old),
-            _ => after.as_ref().zip(line.new),
+            LineKind::Del => shown.before.as_ref().zip(line.old),
+            _ => shown.after.as_ref().zip(line.new),
         };
         let marks = side
             .and_then(|(styles, n)| styles.line(colors.dark, n - 1))
             // A line that doesn't match its source can't take that source's ranges.
             .filter(|marks| marks.iter().all(|(r, _)| r.end <= line.text.len() && line.text.is_char_boundary(r.end)))
-            .cloned()
             .unwrap_or_default();
         let row_marks = select.as_ref().map(|(_, source, _)| decor.row(source, n));
         let linked = row_marks.as_ref().is_some_and(|m| m.link.is_some());
@@ -355,18 +457,18 @@ fn diff_body(
             let (this, source, _) = select.as_ref()?;
             blame_note(colors, side, at - 1, c.now, super::history::BlameHover { this: (*this).clone(), path: source.path() })
         });
-        let text = SharedString::from(line.text);
+        let text = SharedString::from(line.text.clone());
         let pick = select.as_ref().map(|(this, source, _)| Pick { this: (*this).clone(), source: (*source).clone(), line: text.clone(), row: n, linked, text: code_text.clone(), tint: text_tint(colors) });
         let cells = code_row(colors, select.as_ref(), n)
             .when_some(bg, |s, bg| s.bg(rgb(bg)))
-            .child(div().w(px(3.)).h_full().flex_shrink_0().when_some(bars[n], |s, hue| s.bg(rgb(hue))))
+            .child(div().w(px(3.)).h_full().flex_shrink_0().when_some(model.bars[n], |s, bar| s.bg(rgb(hue(bar)))))
             // Removed lines have no place in the new file, so no number.
             .child(number(colors, if line.kind == LineKind::Del { None } else { line.new }, width).pr_3())
-            .child(code_cell(offset, StyledText::new(text.clone()).with_highlights(marks), guides.at(levels[n]), pick, note));
+            .child(code_cell(offset, StyledText::new(text.clone()).with_highlights(marks), guides.at(model.levels[n]), pick, note));
         rows = rows.child(cells);
     }
     let gutter = if select.is_some() { GUTTER } else { 0. };
-    Some((rows, longest, gutter + 3. + width + 12.))
+    (rows.child(div().h(px(model.top(count, line_h) - model.top(range.end, line_h)))), model.longest, gutter + 3. + width + 12.)
 }
 
 /// Vertical indent guides for one code row: how many, the gap between them
@@ -824,7 +926,13 @@ impl Workspace {
     /// as a whole and sideways under a fixed gutter.
     pub(super) fn diff_pane(&self, key: SharedString, source: LineSource, old: &str, new: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
-        let name = source.path().to_string_lossy().into_owned();
+        let Some(shown) = self.diff_model(&source, old, new, cx) else {
+            // Being read; it lands in a moment.
+            return div().size_full().into_any_element();
+        };
+        if shown.rows.lines.is_empty() {
+            return empty(colors, Glyph::FileDiff, "No changes", "The two sides are the same.").into_any_element();
+        }
         let this = cx.weak_entity();
         let select = Some((&this, &source, self.selected_rows(&source)));
         let decor = Decor { symbol: self.symbol.as_ref(), link: self.servers.link.as_ref(), tints: tints(colors) };
@@ -833,12 +941,16 @@ impl Workspace {
             blame: self.show_blame.then(|| self.diff_blame_for(&source, old, new, cx)).flatten(),
             now: chrono::Utc::now().timestamp(),
         });
-        let Some((rows, longest, gutter)) =
-            diff_body(colors, &name, old, new, self.sideways_offset(&key), select, decor, &self.code_text_for(&source), cursor, window)
-        else {
-            return empty(colors, Glyph::FileDiff, "No changes", "The two sides are the same.").into_any_element();
-        };
         let scroll = self.sideways.borrow_mut().entry(key.clone()).or_default().scroll.clone();
+        // What shows of the rows: from how far the view has scrolled, down a
+        // window's height (the pane is never taller). The scroll is held to
+        // the rows there are, as it will be once they're laid out, so rows
+        // that grew fewer never leave the view looking past their end.
+        let height = shown.rows.top(shown.rows.lines.len(), line_h()) + 16.;
+        let top = (-f32::from(scroll.offset().y)).min(height - f32::from(scroll.bounds().size.height)).max(0.);
+        let visible = (top, top + f32::from(window.viewport_size().height));
+        let (rows, longest, gutter) =
+            diff_body(colors, &shown, visible, self.sideways_offset(&key), select, decor, &self.code_text_for(&source), cursor, window);
         let list = div().id(key.clone()).size_full().overflow_y_scroll().track_scroll(&scroll).child(rows);
         self.code_text.borrow_mut().forget_layout();
         self.scroll_sideways(key, longest, gutter, editor_glyph_width(window), list, cx)
@@ -847,6 +959,77 @@ impl Workspace {
             .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
             .into_any_element()
+    }
+
+    /// What to draw for a diff pane's two texts. Their rows and syntax are
+    /// worked out in the background the first time these texts are seen: the
+    /// rows land first and draw plain, then the colours. Until then this is
+    /// what the pane drew last, if anything.
+    fn diff_model(&self, source: &LineSource, old: &str, new: &str, cx: &mut Context<Self>) -> Option<DiffShown> {
+        let tab = syntax::tab_width();
+        let mut all = self.diff_models.borrow_mut();
+        let last = match all.get(source) {
+            Some(known) if known.tab == tab && &*known.old == old && &*known.new == new => return known.shown.clone(),
+            Some(known) => known.shown.clone(),
+            None => None,
+        };
+        // Panes long closed leave theirs behind.
+        if all.len() >= 32 {
+            all.clear();
+        }
+        let (old, new): (Arc<str>, Arc<str>) = (old.into(), new.into());
+        all.insert(source.clone(), DiffModel { old: old.clone(), new: new.clone(), tab, shown: last.clone(), fresh: false });
+        let name = source.path().to_string_lossy().into_owned();
+        let source = source.clone();
+        cx.spawn(async move |this, cx| {
+            let background = cx.background_executor().clone();
+            let rows = background.spawn({
+                let (old, new) = (old.clone(), new.clone());
+                async move { DiffRows::new(&old, &new, tab) }
+            });
+            let syntax = syntax::language(&name).is_some().then(|| {
+                let (old, new) = (old.clone(), new.clone());
+                background.spawn(async move { (syntax::parse_text(&name, &old, tab), syntax::parse_text(&name, &new, tab)) })
+            });
+            let land = |shown: DiffShown, plain: bool, cx: &mut AsyncApp| {
+                let _ = this.update(cx, |s, cx| {
+                    let mut all = s.diff_models.borrow_mut();
+                    // Unless the texts moved on meanwhile.
+                    let Some(model) = all.get_mut(&source).filter(|m| Arc::ptr_eq(&m.old, &old) && Arc::ptr_eq(&m.new, &new)) else { return };
+                    // Rows without their colours replace nothing already drawn.
+                    if plain && model.shown.is_some() {
+                        return;
+                    }
+                    (model.shown, model.fresh) = (Some(shown), true);
+                    cx.notify();
+                });
+            };
+            let rows = Rc::new(rows.await);
+            let Some(syntax) = syntax else {
+                return land(DiffShown { rows, before: None, after: None }, false, cx);
+            };
+            land(DiffShown { rows: rows.clone(), before: None, after: None }, true, cx);
+            let (before, after) = syntax.await;
+            let colours = |side: Option<syntax::Parsed>| side.map(|parsed| Rc::new(parsed.into()));
+            land(DiffShown { rows, before: colours(before), after: colours(after) }, false, cx);
+        })
+        .detach();
+        last
+    }
+
+    /// Whether a diff pane's rows have their syntax colours yet.
+    #[cfg(test)]
+    pub(super) fn diff_coloured(&self, source: &LineSource) -> bool {
+        self.diff_models.borrow().get(source).is_some_and(|m| m.fresh && m.shown.as_ref().is_some_and(|s| s.after.is_some()))
+    }
+
+    /// A diff pane's rows, as `diff_lines` makes them of its two sides: the
+    /// ones worked out for drawing it when they're in hand.
+    pub(super) fn diff_rows(&self, source: &LineSource) -> Option<Rc<DiffRows>> {
+        let (old, new) = self.diff_sides(source)?;
+        let tab = syntax::tab_width();
+        let known = self.diff_models.borrow().get(source).filter(|m| m.fresh && m.tab == tab && *m.old == *old && *m.new == *new).and_then(|m| m.shown.clone());
+        Some(known.map_or_else(|| Rc::new(DiffRows::new(&old, &new, tab)), |shown| shown.rows))
     }
 
     /// Put a pane's cursor on row `row`, where its blame shows.
@@ -962,7 +1145,7 @@ impl Workspace {
             }
             _ => {
                 let (old, new) = self.diff_sides(source)?;
-                let all = diff_lines(&old, &new);
+                let all = &self.diff_rows(source)?.lines;
                 let raw = |text: &str, n: Option<usize>| n.and_then(|n| text.lines().nth(n - 1)).map(str::to_string);
                 // Hunk headers aren't drawn, so they aren't copied.
                 all.get(first..=last.min(all.len().checked_sub(1)?))?
@@ -1042,8 +1225,8 @@ impl Workspace {
         match source {
             LineSource::File(_) => None,
             LineSource::Diff(path) => {
-                let change = self.current_thread()?.changes().into_iter().find(|c| &c.path == path)?;
-                Some((change.old.unwrap_or_default(), change.new))
+                let (old, new) = self.current_thread()?.change_sides(path)?;
+                Some((old.unwrap_or_default(), new))
             }
             LineSource::GitDiff(path, staged) => match self.git_diffs.get(&(path.clone(), *staged)) {
                 Some(Ok(crate::git::Diff::Text { old, new })) => Some((old.clone(), new.clone())),
@@ -1069,8 +1252,7 @@ impl Workspace {
             }
             LineSource::Diff(_) | LineSource::GitDiff(..) | LineSource::Commit(..) => {
                 let path = &lines.source.path();
-                let (old, new) = self.diff_sides(&lines.source)?;
-                let all = diff_lines(&old, &new);
+                let all = &self.diff_rows(&lines.source)?.lines;
                 let picked = all.get(*rows.start()..=(*rows.end()).min(all.len().checked_sub(1)?))?;
                 // A leading hunk header says nothing a line range doesn't.
                 let picked = if picked.first().is_some_and(|l| l.kind == LineKind::Hunk) { &picked[1..] } else { picked };
@@ -1085,10 +1267,13 @@ impl Workspace {
     pub(super) fn diff_view(&self, path: PathBuf, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let relative = self.relative(&path);
-        let change = self.current_thread().and_then(|t| t.changes().into_iter().find(|c| c.path == path));
-        let Some(change) = change else {
+        let Some((old, new)) = self.current_thread().and_then(|t| t.change_sides(&path)) else {
             return empty(colors, Glyph::FileDiff, relative, "This thread hasn't changed this file.").into_any_element();
         };
+        let source = LineSource::Diff(path.clone());
+        let pane = self.diff_pane(SharedString::from(format!("diff-{}", path.display())), source.clone(), old.as_deref().unwrap_or(""), &new, window, cx);
+        // Counted with the rows, once they're in.
+        let counts = self.diff_models.borrow().get(&source).and_then(|m| m.shown.as_ref().map(|shown| (shown.rows.adds, shown.rows.dels)));
         col()
             .size_full()
             .child(pane_header(
@@ -1097,17 +1282,10 @@ impl Workspace {
                 &relative,
                 row()
                     .gap_3()
-                    .when(change.old.is_none(), |s| s.child(pill("New file", colors.green, colors.green_tint).font_family(crate::theme::ui_font())))
-                    .child(stat(colors, change.adds as u32, change.dels as u32)),
+                    .when(old.is_none(), |s| s.child(pill("New file", colors.green, colors.green_tint).font_family(crate::theme::ui_font())))
+                    .when_some(counts, |s, (adds, dels)| s.child(stat(colors, adds as u32, dels as u32))),
             ))
-            .child(div().flex_1().min_h_0().child(self.diff_pane(
-                SharedString::from(format!("diff-{}", path.display())),
-                LineSource::Diff(path.clone()),
-                change.old.as_deref().unwrap_or(""),
-                &change.new,
-                window,
-                cx,
-            )))
+            .child(div().flex_1().min_h_0().child(pane))
             .into_any_element()
     }
 
@@ -1123,11 +1301,11 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{LineKind, diff_lines, diff_span, diff_text};
+    use super::{DiffRows, GAP, LineKind, OVERSCAN, diff_lines, diff_span, diff_text};
 
     #[test]
     fn diff_snippets_mark_lines_and_span_the_new_side() {
-        let lines = diff_lines("a\nb\nc\n", "a\nB\nc\n");
+        let lines = diff_lines("a\nb\nc\n", "a\nB\nc\n", 4);
         assert_eq!(diff_text(&lines[1..]), " a\n-b\n+B\n c");
         assert_eq!(diff_span(&lines[2..4]), Some((2, 2)));
         assert_eq!(diff_span(&lines[2..3]), Some((2, 2)));
@@ -1135,7 +1313,7 @@ mod tests {
 
     #[test]
     fn numbers_both_sides_of_a_diff() {
-        let lines = diff_lines("a\nb\nc\n", "a\nB\nc\nd\n");
+        let lines = diff_lines("a\nb\nc\n", "a\nB\nc\nd\n", 4);
         let shape: Vec<_> = lines.iter().map(|l| (l.kind == LineKind::Hunk, l.old, l.new, l.text.as_str())).collect();
         assert_eq!(
             shape,
@@ -1148,5 +1326,27 @@ mod tests {
                 (false, None, Some(4), "d"),
             ]
         );
+    }
+
+    #[test]
+    fn rows_know_where_they_sit_and_which_show() {
+        // Two hunks: lines 2 and 20 of 30 change.
+        let old: String = (1..=30).map(|n| format!("{n}\n")).collect();
+        let new = old.replace("\n2\n", "\ntwo\n").replace("\n20\n", "\ntwenty\n");
+        let rows = DiffRows::new(&old, &new, 4);
+        assert_eq!((rows.adds, rows.dels, rows.digits), (2, 2, 2));
+        let second = rows.lines.iter().rposition(|l| l.kind == LineKind::Hunk).unwrap();
+        // The first header takes no room; the second, a gap.
+        assert_eq!((rows.top(0, 20.), rows.top(1, 20.), rows.top(2, 20.)), (0., 0., 20.));
+        assert_eq!(rows.top(second + 1, 20.) - rows.top(second, 20.), GAP);
+        let count = rows.lines.len();
+        assert_eq!(rows.top(count, 20.), (count - 2) as f32 * 20. + GAP);
+        // All of a short diff is drawn; a far view of a long one leaves its start out.
+        assert_eq!(rows.showing(0., 600., 20.), 0..count);
+        let long: String = (1..=400).map(|n| format!("line {n}\n")).collect();
+        let rows = DiffRows::new("", &long, 4);
+        assert_eq!(rows.showing(0., 100., 20.), 0..6 + OVERSCAN);
+        assert_eq!(rows.showing(4000., 4100., 20.), 201 - OVERSCAN..206 + OVERSCAN);
+        assert_eq!(rows.showing(1e6, 2e6, 20.), 401 - OVERSCAN..401);
     }
 }

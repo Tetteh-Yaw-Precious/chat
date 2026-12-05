@@ -555,9 +555,16 @@ pub enum Command {
     Reply { id: u64, replies: Option<Vec<(String, Reply)>> },
 }
 
+/// Set on an agent's process to the thread it works for. Whatever it starts
+/// inherits it, even commands it detaches, so a dev server can be traced back
+/// to the thread that launched it.
+pub const THREAD_ENV: &str = "CHAT_THREAD";
+
 /// Open a connection: returns the command and event ends, and the future that
 /// drives it. Dropping that future kills the agent process. With `previous`,
 /// the agent is asked to reopen that session rather than start a new one.
+/// `thread`, when given, is set as [`THREAD_ENV`] for the agent.
+#[allow(clippy::too_many_arguments)]
 pub fn connect(
     spec: AgentSpec,
     cwd: PathBuf,
@@ -565,11 +572,12 @@ pub fn connect(
     previous: Option<String>,
     picks: Vec<(String, String)>,
     tool: Option<Vec<String>>,
+    thread: Option<String>,
 ) -> (UnboundedSender<Command>, UnboundedReceiver<Event>, impl Future<Output = ()> + Send + 'static) {
     let (command_tx, command_rx) = unbounded();
     let (event_tx, event_rx) = unbounded();
     let run = async move {
-        let result = run(spec.clone(), cwd, extra, previous, picks, tool, command_rx, event_tx.clone()).await;
+        let result = run(spec.clone(), cwd, extra, previous, picks, tool, thread, command_rx, event_tx.clone()).await;
         let _ = event_tx.unbounded_send(Event::Closed(result.err().map(|e| spec.failure(e))));
     };
     (command_tx, event_rx, run)
@@ -579,7 +587,7 @@ pub fn connect(
 /// is given no tools of Chat's and every permission it asks for is refused,
 /// so it can only answer from the prompt. The agent stops once it has replied.
 pub async fn ask_once(spec: AgentSpec, cwd: PathBuf, prompt: String) -> Result<String, String> {
-    let (commands, mut events, run) = connect(spec, cwd, Vec::new(), None, Vec::new(), None);
+    let (commands, mut events, run) = connect(spec, cwd, Vec::new(), None, Vec::new(), None, None);
     // Commands wait until the session is ready.
     let _ = commands.unbounded_send(Command::Prompt(prompt));
     let collect = async move {
@@ -668,6 +676,7 @@ async fn run(
     previous: Option<String>,
     picks: Vec<(String, String)>,
     tool: Option<Vec<String>>,
+    thread: Option<String>,
     mut commands: UnboundedReceiver<Command>,
     events: UnboundedSender<Event>,
 ) -> Result<(), agent_client_protocol::Error> {
@@ -682,6 +691,9 @@ async fn run(
     let mut config = AcpAgentConfig::new(command).args(spec.args.iter().cloned());
     if let Some(path) = path {
         config = config.env("PATH", path);
+    }
+    if let Some(thread) = thread {
+        config = config.env(THREAD_ENV, thread);
     }
     // Claude Code leaves its task-list tools out for newer models unless asked;
     // the adapter turns those tools into the plan shown in the Context panel.
@@ -1521,7 +1533,7 @@ mod tests {
             return;
         }
         let spec = AgentSpec::new("Mock", "python3", &[script]);
-        let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None);
+        let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None, None);
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
         for skip in [false, true] {
@@ -1563,7 +1575,7 @@ mod tests {
             return;
         }
         let spec = AgentSpec::new("Mock", "python3", &[script]);
-        let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None);
+        let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None, None);
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
 
@@ -1632,7 +1644,7 @@ mod tests {
             return;
         }
         let spec = AgentSpec::new("Mock", "python3", &[script]);
-        let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), Some("mock-7".into()), Vec::new(), None);
+        let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), Some("mock-7".into()), Vec::new(), None, None);
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
         let Event::Ready { session, history, .. } = (0..10).map(|_| next()).find(|e| !matches!(e, Event::Commands(_))).unwrap()

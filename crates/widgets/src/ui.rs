@@ -29,13 +29,23 @@ pub fn icon(name: impl Into<Icon>) -> Icon {
 pub fn icon_button(id: impl Into<ElementId>, name: impl Into<Icon>, tip: &'static str) -> Button {
     Button::new(id).icon(name).ghost().small().tooltip(tip)
 }
-/// An icon toggle that reads as "on" through color.
-pub fn toggle(colors: Palette, id: &'static str, name: impl Into<Icon>, tip: &'static str, on: bool) -> Button {
-    Button::new(id)
-        .icon(icon(name).text_color(rgb(if on { colors.blue } else { colors.muted })))
-        .ghost()
-        .xsmall()
-        .tooltip(tip)
+/// An icon toggle that reads as "on" through color. A plain 22px square with
+/// a 14px icon, the same as the status bar's other icon buttons; a `Button`
+/// would shrink the icon to its own size scale.
+pub fn toggle(colors: Palette, id: &'static str, name: impl Into<Icon>, tip: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .size(px(22.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(colors.hover)))
+        .child(icon(name).text_color(rgb(if on { colors.blue } else { colors.muted })))
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
 }
 pub fn divider(colors: Palette) -> Div {
     div()

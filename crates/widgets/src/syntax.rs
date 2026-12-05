@@ -21,13 +21,63 @@ const MAX_BYTES: usize = 1_500_000;
 const MAX_LINES: usize = 40_000;
 
 pub type LineStyles = Vec<(Range<usize>, HighlightStyle)>;
+
+/// How many lines are coloured at a time. Styling costs far more than its
+/// share on long ranges, so a text is coloured block by block, as its lines
+/// are asked for: a long file costs only what's drawn of it.
+const BLOCK: usize = 64;
+
+/// A text read by its grammar, not yet coloured. Made anywhere, including off
+/// the UI thread; [`Highlights`] colours it.
+pub struct Parsed {
+    highlighter: SyntaxHighlighter,
+    /// Where each line starts in the parsed text, and how long it is.
+    starts: Vec<usize>,
+    lens: Vec<usize>,
+    len: usize,
+}
+const _: fn() = || {
+    fn sendable<T: Send>() {}
+    sendable::<Parsed>();
+};
+
+/// One theme's styles for a block of lines.
+type Blocks = HashMap<(bool, usize), Rc<Vec<LineStyles>>>;
+
+/// A text's syntax colours, by line and for either theme, worked out as lines
+/// are asked for.
 pub struct Highlights {
-    pub light: Vec<LineStyles>,
-    pub dark: Vec<LineStyles>,
+    parsed: Parsed,
+    blocks: RefCell<Blocks>,
+}
+impl From<Parsed> for Highlights {
+    fn from(parsed: Parsed) -> Self {
+        Self { parsed, blocks: RefCell::default() }
+    }
 }
 impl Highlights {
-    pub fn line(&self, dark: bool, n: usize) -> Option<&LineStyles> {
-        if dark { self.dark.get(n) } else { self.light.get(n) }
+    /// How many lines the text has.
+    pub fn len(&self) -> usize {
+        self.parsed.starts.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.parsed.starts.is_empty()
+    }
+    pub fn line(&self, dark: bool, n: usize) -> Option<LineStyles> {
+        if n >= self.len() {
+            return None;
+        }
+        let block = n / BLOCK;
+        let styles = self.blocks.borrow_mut().entry((dark, block)).or_insert_with(|| Rc::new(self.parsed.block(dark, block))).clone();
+        styles.get(n % BLOCK).cloned()
+    }
+}
+impl Parsed {
+    fn block(&self, dark: bool, block: usize) -> Vec<LineStyles> {
+        let (from, to) = (block * BLOCK, ((block + 1) * BLOCK).min(self.starts.len()));
+        let bytes = self.starts[from]..self.starts.get(to).copied().unwrap_or(self.len);
+        let theme: &HighlightTheme = if dark { &ONE_DARK } else { &ONE_LIGHT };
+        per_line(&self.highlighter.styles(&bytes, theme), &self.starts[from..to], &self.lens[from..to])
     }
 }
 
@@ -78,15 +128,18 @@ pub fn language(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Highlight `lines` (already tab-expanded) as `lang`, for both themes.
-pub fn highlight(lang: &str, lines: &[SharedString]) -> Option<Highlights> {
+/// Read `lines` (already tab-expanded) as `lang`. This is the parse alone,
+/// which is quick and may run on any thread.
+pub fn parse<S: AsRef<str>>(lang: &str, lines: &[S]) -> Option<Parsed> {
     if lines.len() > MAX_LINES {
         return None;
     }
     let mut text = String::new();
-    let mut starts = Vec::with_capacity(lines.len());
+    let (mut starts, mut lens) = (Vec::with_capacity(lines.len()), Vec::with_capacity(lines.len()));
     for l in lines {
+        let l = l.as_ref();
         starts.push(text.len());
+        lens.push(l.len());
         text.push_str(l);
         text.push('\n');
     }
@@ -95,12 +148,19 @@ pub fn highlight(lang: &str, lines: &[SharedString]) -> Option<Highlights> {
     }
     let mut highlighter = SyntaxHighlighter::new(lang);
     highlighter.update(None, &Rope::from_str(&text));
-    let whole = 0..text.len();
-    let split = |theme: &HighlightTheme| per_line(&highlighter.styles(&whole, theme), &starts, lines);
-    Some(Highlights {
-        light: split(&ONE_LIGHT),
-        dark: split(&ONE_DARK),
-    })
+    Some(Parsed { highlighter, starts, lens, len: text.len() })
+}
+
+/// [`parse`] for a whole text, its tabs expanded to `tab` columns: what a
+/// background task calls, where the UI thread's tab width can't be read.
+pub fn parse_text(name: &str, text: &str, tab: usize) -> Option<Parsed> {
+    let lines: Vec<String> = text.lines().map(|l| expand_tabs_to(l, tab)).collect();
+    parse(language(name)?, &lines)
+}
+
+/// Highlight `lines` (already tab-expanded) as `lang`, for both themes.
+pub fn highlight(lang: &str, lines: &[SharedString]) -> Option<Highlights> {
+    parse(lang, lines).map(Highlights::from)
 }
 
 pub const DEFAULT_TAB_WIDTH: usize = 4;
@@ -129,7 +189,8 @@ pub fn expand_tabs(line: &str) -> String {
     expand_tabs_to(line, tab_width())
 }
 
-fn expand_tabs_to(line: &str, width: usize) -> String {
+/// `expand_tabs` for a given tab width, for where the UI thread's can't be read.
+pub fn expand_tabs_to(line: &str, width: usize) -> String {
     if !line.contains('\t') {
         return line.to_string();
     }
@@ -403,15 +464,17 @@ fn one(appearance: &str, c: Ui) -> HighlightTheme {
 }
 
 /// Clip whole-text styles to each line, as line-relative ranges.
-fn per_line(styles: &[(Range<usize>, HighlightStyle)], starts: &[usize], lines: &[SharedString]) -> Vec<LineStyles> {
-    let mut out = vec![LineStyles::new(); lines.len()];
+/// Styles over byte ranges of a text, split among the lines that start at
+/// `starts` and are `lens` long.
+fn per_line(styles: &[(Range<usize>, HighlightStyle)], starts: &[usize], lens: &[usize]) -> Vec<LineStyles> {
+    let mut out = vec![LineStyles::new(); starts.len()];
     for (range, style) in styles {
         if *style == HighlightStyle::default() || range.is_empty() {
             continue;
         }
         let mut line = starts.partition_point(|s| *s <= range.start).saturating_sub(1);
-        while line < lines.len() {
-            let (start, len) = (starts[line], lines[line].len());
+        while line < starts.len() {
+            let (start, len) = (starts[line], lens[line]);
             if start >= range.end {
                 break;
             }
@@ -442,18 +505,31 @@ mod tests {
     fn styles_stay_within_their_lines() {
         let lines = ["fn main() {", "    let x = \"hi\";", "}"].map(SharedString::from);
         let h = highlight("rust", &lines).expect("rust grammar");
-        assert_eq!(h.dark.len(), 3);
-        assert!(h.dark[0].iter().any(|(r, _)| &lines[0][r.clone()] == "fn"));
-        for (n, styles) in h.light.iter().enumerate() {
-            assert!(styles.iter().all(|(r, _)| r.end <= lines[n].len()));
+        assert_eq!(h.len(), 3);
+        assert!(h.line(true, 0).unwrap().iter().any(|(r, _)| &lines[0][r.clone()] == "fn"));
+        for n in 0..3 {
+            assert!(h.line(false, n).unwrap().iter().all(|(r, _)| r.end <= lines[n].len()));
         }
+        assert!(h.line(true, 3).is_none());
+    }
+    #[test]
+    fn lines_colour_the_same_block_by_block() {
+        // Past one block, with a comment running across the join.
+        let mut src: Vec<String> = (0..super::BLOCK - 1).map(|n| format!("let x{n} = \"s\";")).collect();
+        src.extend(["/* a comment".to_string(), "still the comment */ fn f() {}".to_string(), "struct S;".to_string()]);
+        let h = highlight("rust", &src.iter().map(SharedString::from).collect::<Vec<_>>()).expect("rust grammar");
+        let last = super::BLOCK;
+        let comment = h.line(true, last).unwrap();
+        assert!(comment.iter().any(|(r, _)| r.start == 0), "a comment begun in the block before still colours this one");
+        assert_eq!(h.line(true, 0), h.line(true, 1));
+        assert!(h.line(true, last + 1).unwrap().iter().any(|(r, _)| &src[last + 1][r.clone()] == "struct"));
     }
     #[test]
     fn caches_by_language_and_text() {
         let text = "fn main() {\n\tlet x = 1;\n}\n";
         let first = cached("rust", text).expect("rust grammar");
         assert!(std::rc::Rc::ptr_eq(&first, &cached("a/b.rs", text).unwrap()));
-        assert_eq!(first.dark.len(), lines(text).len());
+        assert_eq!(first.len(), lines(text).len());
         assert_eq!(lines(text)[1], "    let x = 1;");
         assert!(cached("txt", text).is_none());
     }

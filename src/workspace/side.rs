@@ -71,7 +71,52 @@ fn item(colors: Palette, lead: impl IntoElement, name: &str, note: impl IntoElem
         .child(note)
 }
 
+/// How often the Context panel looks again for the thread's dev servers.
+const SERVERS_EVERY: Duration = Duration::from_secs(3);
+
+/// The tag a thread's agent carries, and so whatever it starts: this run of
+/// the app, then the thread. See [`crate::agent::THREAD_ENV`].
+pub(super) fn thread_tag(thread: usize) -> String {
+    format!("{}-{thread}", std::process::id())
+}
+
 impl Workspace {
+    /// Keep the dev servers each thread started current while the Context
+    /// panel shows, where they're listed.
+    pub(super) fn watch_thread_servers(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let prefix = format!("{}-", std::process::id());
+            loop {
+                let Ok(look) = this.read_with(cx, |s, _| s.side_open && s.side == Side::Context) else { break };
+                if look {
+                    let scan = prefix.clone();
+                    let found = cx.background_executor().spawn(async move { dev_servers::by_thread(&scan) }).await;
+                    let found: HashMap<usize, Vec<dev_servers::DevServer>> =
+                        found.into_iter().filter_map(|(tag, servers)| Some((tag.strip_prefix(&prefix)?.parse().ok()?, servers))).collect();
+                    let alive = this.update(cx, |s, cx| {
+                        if s.thread_servers != found {
+                            s.thread_servers = found;
+                            cx.notify();
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(SERVERS_EVERY).await;
+            }
+        })
+        .detach();
+    }
+
+    fn stop_dev_server(&mut self, server: &dev_servers::DevServer, cx: &mut Context<Self>) {
+        dev_servers::stop(server);
+        for servers in self.thread_servers.values_mut() {
+            servers.retain(|s| s.pid != server.pid);
+        }
+        cx.notify();
+    }
+
     /// The folders the project spans, each with the branch it has checked out.
     fn folders_section(&self, cx: &mut Context<Self>) -> Option<Div> {
         let colors = palette(cx);
@@ -311,6 +356,42 @@ impl Workspace {
                     .on_click(cx.listener(move |s, _, window, cx| s.open_canvas(&dir, window, cx))),
             );
         }
+        // Dev servers the thread's agent started and that are still listening.
+        let servers = self.thread_servers.get(&thread.id).cloned().unwrap_or_default();
+        let roots = project.roots();
+        let mut server_rows = col();
+        for (i, server) in servers.iter().enumerate() {
+            let url = format!("http://localhost:{}", server.port);
+            let group: SharedString = format!("server-{i}").into();
+            let stopping = server.clone();
+            server_rows = server_rows.child(
+                item(
+                    colors,
+                    div().size(px(7.)).mx(px(3.)).rounded_full().bg(rgb(colors.green)),
+                    &format!("localhost:{}", server.port),
+                    row()
+                        .gap_1()
+                        .child(label(colors, format!("{} · {}", server.command, dev_servers::place(server, &roots))))
+                        .child(
+                            div().opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(
+                                icon_button(("stop-server", i), Glyph::Stop, "Stop server")
+                                    .xsmall()
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        cx.stop_propagation();
+                                        s.stop_dev_server(&stopping, cx);
+                                    })),
+                            ),
+                        ),
+                )
+                .id(("context-server", i))
+                .group(group)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(colors.hover)))
+                .on_click(cx.listener(move |s, _, window, cx| {
+                    s.open_browser(Some(url.clone()), window, cx);
+                })),
+            );
+        }
         let folders = self.folders_section(cx);
         col()
             .pb_3()
@@ -327,6 +408,7 @@ impl Workspace {
                 let title = if working > 0 { format!("Subagents · {working} working") } else { "Subagents".to_string() };
                 s.child(section(colors, title, Some(subagents.len()))).child(subagent_rows)
             })
+            .when(!servers.is_empty(), |s| s.child(section(colors, "Servers", Some(servers.len()))).child(server_rows))
             .when(!prototypes.is_empty(), |s| s.child(section(colors, "Prototypes", Some(prototypes.len()))).child(prototype_rows))
             .when(!files.is_empty(), |s| s.child(section(colors, "Files", Some(files.len()))).child(file_rows))
             .when(!found.is_empty(), |s| s.child(section(colors, "Instructions", Some(found.len()))).child(instructions))
