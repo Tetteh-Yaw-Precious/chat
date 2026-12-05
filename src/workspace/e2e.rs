@@ -1439,6 +1439,42 @@ fn long_diffs_draw_only_what_shows(cx: &mut TestAppContext) {
     assert!((1400..1700).any(|row| drawn(&mut d, row)) && !drawn(&mut d, 700) && !drawn(&mut d, 2300), "the middle shows, and nothing far from it");
 }
 
+/// A change tab follows its file when the whole change is staged, and back
+/// when it is unstaged, rather than going stale on the side it left.
+#[gpui::test]
+fn change_tabs_follow_staging(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let main_rs = project.join("src/main.rs");
+    let mut d = boot(cx, &config);
+    d.settle();
+    let opened = main_rs.clone();
+    d.wait("the unstaged change", 30, |d| {
+        let opened = opened.clone();
+        d.act(move |s, cx| s.open(TabKind::GitDiff(opened, false), cx));
+        d.read(|s| s.diff_sides(&LineSource::GitDiff(main_rs.clone(), false)).is_some())
+    });
+    let tabs = d.read(|s| s.tabs.len());
+
+    for staged in [true, false] {
+        if staged {
+            sh(&project, &["git", "add", "src/main.rs"]);
+        } else {
+            sh(&project, &["git", "reset", "-q", "src/main.rs"]);
+        }
+        d.act(|s, cx| {
+            s.git_diffs.clear();
+            s.refresh_git(cx);
+        });
+        let side = TabKind::GitDiff(main_rs.clone(), staged);
+        d.wait("the tab to follow the change", 30, |d| d.active() == side);
+        assert_eq!(d.read(|s| s.tabs.len()), tabs, "the same tab, not another");
+        let source = LineSource::GitDiff(main_rs.clone(), staged);
+        d.wait("the diff on its new side", 30, |d| d.read(|s| s.diff_sides(&source).is_some()));
+        assert_eq!(d.read(|s| s.stale(&side)), None);
+    }
+}
+
 /// The agent's questions show as a card: a choice is picked, the "Other" box
 /// takes typing, and Submit sends both back, after which the card shows them.
 #[gpui::test]

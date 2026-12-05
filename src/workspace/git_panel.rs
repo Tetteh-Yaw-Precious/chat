@@ -303,6 +303,33 @@ impl Workspace {
         })
         .detach();
     }
+    /// A change tab follows its file across when it is staged or unstaged whole:
+    /// a tab on a side with nothing left turns to the other side, if that one
+    /// has the change and isn't open in a tab of its own already.
+    fn follow_git_diffs(&mut self, cx: &mut Context<Self>) {
+        let has = |s: &Self, path: &Path, staged: bool| {
+            s.git_snapshots.values().filter_map(|s| s.as_ref().ok()).find(|s| path.starts_with(&s.root)).map(|snapshot| {
+                let relative = path.strip_prefix(&snapshot.root).unwrap_or(path);
+                snapshot.entries.iter().any(|e| e.path == relative && if staged { e.staged() } else { e.unstaged() })
+            })
+        };
+        for i in 0..self.tabs.len() {
+            let TabKind::GitDiff(path, staged) = self.tabs[i].kind.clone() else { continue };
+            // Unknown until the file's repository has been read.
+            if has(self, &path, staged) != Some(false) || has(self, &path, !staged) != Some(true) {
+                continue;
+            }
+            let flipped = TabKind::GitDiff(path.clone(), !staged);
+            if self.tabs.iter().any(|t| t.kind == flipped) {
+                continue;
+            }
+            self.tabs[i].kind = flipped;
+            self.git_diffs.remove(&(path.clone(), staged));
+            if !self.git_diffs.contains_key(&(path.clone(), !staged)) {
+                self.load_git_diff(path, !staged, cx);
+            }
+        }
+    }
     /// Read every folder of the project again (each shows its branch), and the
     /// diff in the open tab.
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
@@ -361,6 +388,7 @@ impl Workspace {
                 if let Some((key, diff)) = diff {
                     s.git_diffs.insert(key, diff);
                 }
+                s.follow_git_diffs(cx);
                 s.sync_git_watch();
                 // The same events add and remove files in the Files page.
                 s.refresh_listings(cx);
