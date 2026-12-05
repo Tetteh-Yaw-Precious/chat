@@ -1136,6 +1136,17 @@ fn blame_leads_to_the_commit_graph(cx: &mut TestAppContext) {
     let source = LineSource::Commit(project.clone(), head.clone(), file);
     let (old, new) = d.read(|s| s.diff_sides(&source).expect("text"));
     assert!(old.is_empty() && !new.is_empty());
+    // "Open diff" puts the file's change in a tab of its own.
+    let file = d.read(|s| s.histories[&project].file.clone().unwrap());
+    let (root, sha, opened) = (project.clone(), head.clone(), file.clone());
+    d.act(move |s, cx| s.open_commit_diff(root, sha, opened, cx));
+    assert_eq!(d.active(), TabKind::CommitDiff(project.clone(), head.clone(), file));
+    assert!(d.cx.debug_bounds("commit-diff-sha").is_some(), "the tab names its commit");
+    // Its hash leads back to the graph.
+    let sha = d.cx.debug_bounds("commit-diff-sha").unwrap();
+    d.cx.simulate_click(sha.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.active(), TabKind::Commits(project.clone()));
     // A second click on the listed commit closes its detail.
     let row = d.cx.debug_bounds("commit-row:0").unwrap();
     d.cx.simulate_click(row.center(), Modifiers::none());

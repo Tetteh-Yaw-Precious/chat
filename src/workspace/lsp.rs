@@ -905,7 +905,12 @@ self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
         }
         let Some(range) = at.and_then(|ix| word_at(line, ix)) else { return };
         let word = line[range.clone()].to_string();
-        let origin = Spot { row: matches!(source, LineSource::File(_)).then_some(row), tab: tab_of(&source) };
+        // A commit's file shows in the graph or in a tab of its own: back to whichever it was.
+        let tab = match &source {
+            LineSource::Commit(..) => self.tabs[self.active].kind.clone(),
+            _ => tab_of(&source),
+        };
+        let origin = Spot { row: matches!(source, LineSource::File(_)).then_some(row), tab };
         let asked: LocalBoxFuture<'static, anyhow::Result<Locations>>;
         let id;
         if let Some(target) = self.target(&source, row, range.start) {

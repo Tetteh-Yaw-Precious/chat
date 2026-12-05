@@ -129,7 +129,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
     match kind {
         TabKind::Chat => Glyph::Message.into(),
         TabKind::File(_) => Glyph::FileCode.into(),
-        TabKind::Diff(_) | TabKind::GitDiff(..) => Glyph::FileDiff.into(),
+        TabKind::Diff(_) | TabKind::GitDiff(..) | TabKind::CommitDiff(..) => Glyph::FileDiff.into(),
         TabKind::Terminal(_) => Glyph::Terminal.into(),
         TabKind::ServerLog(..) => Glyph::Zap.into(),
         TabKind::GitOutput(_) => Glyph::Branch.into(),
@@ -1081,6 +1081,12 @@ impl Workspace {
                 let many = self.current_project().roots().len() > 1;
                 ("Commits".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
             }
+            TabKind::CommitDiff(_, sha, path) => {
+                let shown = path.to_string_lossy();
+                let (name, dir) = split_path(&shown);
+                let sha = super::history::short(sha);
+                (name.to_string(), if dir.is_empty() { sha } else { format!("{sha} · {dir}") })
+            }
             TabKind::Subagent(id) => {
                 let tool = self.current_thread().and_then(|t| crate::model::find_subagent(&t.blocks, id));
                 let kind = tool.and_then(|t| t.subagent.as_ref()?.kind.clone());
@@ -1126,6 +1132,7 @@ impl Workspace {
                     TabKind::ServerLog(name, root) => format!("{name} logs · {}", full(root)),
                     TabKind::GitOutput(root) => format!("Git output · {}", full(root)),
                     TabKind::Commits(root) => format!("Commits · {}", full(root)),
+                    TabKind::CommitDiff(root, sha, path) => format!("Commit {} · {}", super::history::short(sha), full(&root.join(path))),
                     TabKind::Subagent(_) => {
                         let (name, kind) = self.tab_name(&t.kind, cx);
                         if kind.is_empty() { format!("Subagent · {name}") } else { format!("{kind} subagent · {name}") }
@@ -1163,7 +1170,7 @@ impl Workspace {
                         (TabKind::Browser(id), _) => self.browser_glyph(*id, cx).into(),
                         (kind, _) => tab_glyph(kind),
                     }).size(px(13.)).text_color(rgb(match (&t.kind, active) {
-                        (TabKind::Diff(_) | TabKind::GitDiff(..), _) => colors.amber,
+                        (TabKind::Diff(_) | TabKind::GitDiff(..) | TabKind::CommitDiff(..), _) => colors.amber,
                         (_, true) => colors.blue,
                         _ => colors.muted,
                     })))
@@ -1271,7 +1278,7 @@ impl Workspace {
                     "Nothing is unstaged in this file anymore. This diff is out of date."
                 })
             }
-            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::Subagent(_) => None,
+            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::CommitDiff(..) | TabKind::Subagent(_) => None,
         }
     }
 
@@ -1288,6 +1295,7 @@ impl Workspace {
             TabKind::GitOutput(root) => return self.git_output_view(root, cx),
             TabKind::Browser(id) => return self.browser_view(*id, cx),
             TabKind::Commits(root) => return self.history_view(root, window, cx),
+            TabKind::CommitDiff(root, sha, path) => return self.commit_diff_view(root, sha, path, window, cx),
             TabKind::Subagent(id) => return self.subagent_view(id, window, cx),
         };
         // A Git diff that failed to load already says why in its place.
