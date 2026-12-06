@@ -747,7 +747,7 @@ impl Workspace {
                 div()
                     .id(SharedString::from(format!("subagent-{scope}")))
                     .size_full()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().map(own_axis)
                     .track_scroll(&self.subagent_scroll)
                     .child(list.mx_auto()),
             )

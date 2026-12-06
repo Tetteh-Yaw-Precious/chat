@@ -15,6 +15,7 @@ mod dashboard;
 mod detached;
 mod editing;
 mod effort;
+mod file_ops;
 use chat_widgets::file_kind;
 use chat_widgets::mention::FileMention;
 mod find;
@@ -43,6 +44,7 @@ use chat_widgets::terminal;
 mod toast;
 mod transcript;
 mod usage;
+mod working;
 use chat_widgets::bubble;
 pub use terminal::init_terminal_keys;
 mod ui;
@@ -331,6 +333,8 @@ pub struct Workspace {
     /// The popover's corner that sits at `popup_position`: menus low in the window open upward.
     popup_corner: Corner,
     popup_anchor: Option<&'static str>,
+    /// The editor the code menu was opened over, which gets focus back when it closes.
+    menu_editor: Option<Entity<gpui_component::input::InputState>>,
     /// When the popover opened, and the point on its trigger its drop grows from.
     popup_opened: Instant,
     popup_from: Point<Pixels>,
@@ -343,10 +347,12 @@ pub struct Workspace {
     /// Where each popover trigger was last painted.
     anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     /// Settings, in a window of its own: open (or on its way), and its window once up.
-    /// Chat's own repository, when it's one of the projects, and whether a
-    /// build of it is being installed.
+    /// Chat's own repository, when it's one of the projects, whether a build
+    /// of it is being installed, and whether one is installed and waiting on
+    /// running turns to restart into.
     own_repo: Option<PathBuf>,
     installing: bool,
+    restart_pending: bool,
     prefs_open: bool,
     prefs_window: Option<AnyWindowHandle>,
     prefs_focus: FocusHandle,
@@ -435,6 +441,8 @@ pub struct Workspace {
     effort_open: bool,
     /// The usage widget is open while this redraws it.
     usage_tick: Option<Task<()>>,
+    /// The working threads list over the status bar.
+    working: working::Hover,
     /// The dashboard, while it shows in place of the threads and tabs.
     dashboard: Option<dashboard::Dashboard>,
     /// Where the effort slider's track was last painted, to map the pointer to a step.
@@ -457,6 +465,15 @@ pub struct Workspace {
     /// A question just arrived on the showing thread; the next frame moves the keys to it.
     focus_ask: bool,
     rename_position: Point<Pixels>,
+    /// The file or folder being made from the Files page: the folder it goes
+    /// in and whether it's a folder, with the field its name is typed in.
+    creating: Option<(PathBuf, bool)>,
+    /// The Files page's row last clicked, which ⌘ ⌫ sends to the Trash while
+    /// the page has the keys.
+    file_selected: Option<PathBuf>,
+    files_focus: FocusHandle,
+    create_input: Entity<InputState>,
+    create_position: Point<Pixels>,
     /// The thread the composer's text belongs to, and what other threads had
     /// typed when they were left: text and the files mentioned in it.
     draft_owner: Option<usize>,
@@ -573,6 +590,7 @@ impl Workspace {
             }
         })
         .detach();
+        let create_input = cx.new(|cx| InputState::new(window, cx).placeholder("name, or folder/name"));
         let new_project_input = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
         cx.subscribe_in(&new_project_input, window, |s, _, e: &gpui_component::input::InputEvent, window, cx| {
             if let gpui_component::input::InputEvent::PressEnter { .. } = e {
@@ -662,6 +680,7 @@ impl Workspace {
             popup_position: Point::default(),
             popup_corner: Corner::TopLeft,
             popup_anchor: None,
+            menu_editor: None,
             popup_opened: Instant::now(),
             popup_from: Point::default(),
             popup_settled: Rc::default(),
@@ -670,6 +689,7 @@ impl Workspace {
             anchors: Rc::default(),
             own_repo: None,
             installing: false,
+            restart_pending: false,
             prefs_open: false,
             prefs_window: None,
             prefs_focus: cx.focus_handle(),
@@ -719,11 +739,17 @@ impl Workspace {
             servers: lsp::Servers::default(),
             effort_open: false,
             usage_tick: None,
+            working: Default::default(),
             dashboard: None,
             effort_track: Rc::default(),
             effort_dragging: false,
             renaming: None,
             rename_input,
+            creating: None,
+            file_selected: None,
+            files_focus: cx.focus_handle(),
+            create_input,
+            create_position: Point::default(),
             new_project: None,
             new_project_input,
             ask_inputs: HashMap::new(),
@@ -1511,6 +1537,8 @@ impl Workspace {
         }
         self.save_soon(cx);
         cx.notify();
+        // A new build may be waiting on this turn to restart into.
+        self.restart_when_idle(cx);
     }
     /// Switch the current thread to another agent. A blank thread just changes
     /// hands; a started one is handed off: the new agent opens a fresh session
@@ -1967,13 +1995,7 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                let roots = s.current_project().roots();
-                // Open the folder and those above it, so what landed shows.
-                for folder in dir.ancestors().take_while(|d| roots.iter().any(|r| d.starts_with(r))) {
-                    if !roots.contains(&folder.to_path_buf()) || roots.len() > 1 {
-                        s.expanded.insert(folder.to_path_buf());
-                    }
-                }
+                s.show_in_tree(&dir);
                 s.refresh_listings(cx);
                 let failed: Vec<String> = copied.into_iter().filter_map(Result::err).map(|e| e.to_string()).collect();
                 match failed.as_slice() {
@@ -2069,13 +2091,16 @@ impl Workspace {
             }
             s.dismissed = s.popup_anchor.take().map(|a| (a, Instant::now()));
             // Back to where the menu was opened from.
-            if s.prefs_window == Some(window.window_handle()) {
+            if let Some(editor) = s.menu_editor.take() {
+                // A file's code: the caret stays in it.
+                editor.update(cx, |i, cx| i.focus(window, cx));
+            } else if s.prefs_window == Some(window.window_handle()) {
                 s.prefs_focus.focus(window);
             } else if s.main_window.is_some_and(|main| main != window.window_handle()) {
                 // A detached file's window: back to its code.
                 s.focus.focus(window);
-            } else if s.renaming.is_some() {
-                // The menu's Rename item has just put the caret in the name field.
+            } else if s.renaming.is_some() || s.creating.is_some() {
+                // The menu's item has just put the caret in the name field.
             } else if s.dismissed.is_some_and(|(a, _)| a == lsp::LOCATIONS) {
                 // Back to the code the list was opened from.
                 s.focus.focus(window);
@@ -2429,7 +2454,15 @@ impl Render for Workspace {
                 }
                 // Typing or pasting with nothing else taking keys starts the message in the composer.
                 let m = e.keystroke.modifiers;
-                let typing_here = s.focus.is_focused(window) && matches!(s.tabs[s.active].kind, TabKind::Chat);
+                // ⌘ ⌫ on the Files page sends the row last clicked to the Trash.
+                if key == "backspace" && m.platform && !(m.control || m.alt || m.shift) && s.files_focus.is_focused(window) {
+                    if let Some(path) = s.file_selected.clone() {
+                        cx.stop_propagation();
+                        s.confirm_trash(path, window, cx);
+                    }
+                    return;
+                }
+                let typing_here = (s.focus.is_focused(window) || s.files_focus.is_focused(window)) && matches!(s.tabs[s.active].kind, TabKind::Chat);
                 if typing_here && key == "v" && m.platform && !(m.control || m.alt || m.function || m.shift) {
                     cx.stop_propagation();
                     s.composer.update(cx, |c, cx| c.focus(window, cx));
@@ -2526,6 +2559,19 @@ impl Render for Workspace {
                     .with_priority(2),
                 )
             })
+            .when_some(self.working_view(cx), |root, view| {
+                let at = self.anchors.borrow().get(working::ANCHOR).map(|b| b.top_right() + point(px(8.), px(-6.)));
+                root.child(
+                    deferred(
+                        anchored()
+                            .anchor(Corner::BottomRight)
+                            .position(at.unwrap_or_default())
+                            .snap_to_window_with_margin(px(8.))
+                            .child(view),
+                    )
+                    .with_priority(2),
+                )
+            })
             .when_some(self.usage_open().then(|| self.usage_view(cx)).flatten(), |root, view| {
                 let at = self.anchors.borrow().get("usage").map(|b| b.top_right() - point(px(0.), px(6.)));
                 root.child(
@@ -2533,6 +2579,18 @@ impl Render for Workspace {
                         anchored()
                             .anchor(Corner::BottomRight)
                             .position(at.unwrap_or_default())
+                            .snap_to_window_with_margin(px(8.))
+                            .child(view),
+                    )
+                    .with_priority(2),
+                )
+            })
+            .when_some(self.creating.is_some().then(|| self.create_view(cx)), |root, view| {
+                root.child(
+                    deferred(
+                        anchored()
+                            .anchor(Corner::TopLeft)
+                            .position(self.create_position)
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
                     )

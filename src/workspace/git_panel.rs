@@ -1482,6 +1482,7 @@ impl Workspace {
                     .collect()
             }),
         )
+        .map(own_axis)
         .editor_font()
         .py_2()
         .size_full()
@@ -1672,7 +1673,7 @@ impl Workspace {
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .child(div().id("git-changes-list").size_full().overflow_y_scroll().track_scroll(&self.git_changes_scroll).child(list))
+                .child(div().id("git-changes-list").size_full().overflow_y_scroll().map(own_axis).track_scroll(&self.git_changes_scroll).child(list))
                 .vertical_scrollbar(&self.git_changes_scroll),
         );
 
