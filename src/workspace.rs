@@ -98,6 +98,7 @@ actions!(
         AskPick,
         AskSubmit,
         AskSkip,
+        Find,
         FindInThread,
         FindNext,
         FindPrevious,
@@ -2376,6 +2377,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &AskPick, window, cx| s.ask_pick(window, cx)))
             .on_action(cx.listener(|s, _: &AskSubmit, window, cx| s.ask_finish(false, window, cx)))
             .on_action(cx.listener(|s, _: &AskSkip, window, cx| s.ask_finish(true, window, cx)))
+            .on_action(cx.listener(|s, _: &Find, window, cx| s.find(window, cx)))
             .on_action(cx.listener(|s, _: &FindInThread, window, cx| s.open_thread_find(window, cx)))
             .on_action(cx.listener(|s, _: &FindNext, _, cx| s.thread_find_step(true, cx)))
             .on_action(cx.listener(|s, _: &FindPrevious, _, cx| s.thread_find_step(false, cx)))

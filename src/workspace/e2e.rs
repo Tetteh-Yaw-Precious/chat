@@ -1011,6 +1011,45 @@ fn edits_and_saves_files(cx: &mut TestAppContext) {
 /// with a change's old lines shown inline on a click; picking lines in the
 /// gutter to add to the chat; blame; the right-click menu.
 #[gpui::test]
+fn finds_in_the_file_showing(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let ws = d.ws.clone();
+    let main_rs = project.join("src/main.rs");
+    let opened = main_rs.clone();
+    d.act(move |s, cx| s.open(TabKind::File(opened), cx));
+    d.wait("the editor", 10, |d| d.read(|s| s.editing(&main_rs)));
+    d.settle();
+    // The editor doesn't have the keys yet: ⌘ F is still the file's.
+    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.keys("cmd-f");
+    d.settle();
+    assert_eq!(d.active(), TabKind::File(main_rs.clone()), "⌘ F left the file for the chat");
+    assert!(!d.read(|s| s.thread_find_open), "⌘ F in a file opened the thread's find");
+    let editor = d.read(|s| s.edits[&main_rs].input.clone());
+    let (inside, on_text) = d.cx.update(|window, cx| {
+        let handle = gpui::Focusable::focus_handle(editor.read(cx), cx);
+        (handle.contains_focused(window, cx), handle.is_focused(window))
+    });
+    assert!(inside && !on_text, "the editor's find didn't take the keys: inside {inside}, on the text {on_text}");
+    // A bar over the editor's corner, not a strip across it.
+    let bar = d.cx.debug_bounds("search-panel").expect("the editor's find bar");
+    let pane = d.cx.debug_bounds("file-editor").expect("the editor");
+    assert!(bar.size.width < pane.size.width && bar.right() < pane.right() && bar.right() > pane.center().x, "{bar:?} in {pane:?}");
+    assert!(bar.top() > pane.top() && bar.size.height < px(40.), "{bar:?} in {pane:?}");
+    // In the chat it's the thread's, as before.
+    d.keys("escape");
+    d.act(|s, cx| s.open(TabKind::Chat, cx));
+    d.settle();
+    d.cx.update(|window, cx| ws.read(cx).composer.clone().update(cx, |c, cx| c.focus(window, cx)));
+    d.keys("cmd-f");
+    assert!(d.read(|s| s.thread_find_open));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
 fn decorates_the_editor(cx: &mut TestAppContext) {
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
     let (project, config) = fixture();

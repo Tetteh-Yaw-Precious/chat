@@ -1,5 +1,6 @@
-//! Finding things: text in the thread showing (⌘ F), marked where it's drawn
-//! and stepped through with ↵ and ⇧ ↵; and files by name (⌘ ⇧ O), listed on
+//! Finding things: text in the thread showing (⌘ F, which in a file's tab is
+//! the editor's own find), marked where it's drawn and stepped through with ↵
+//! and ⇧ ↵; and files by name (⌘ ⇧ O), listed on
 //! the Files page from the same index `@` mentions use.
 use super::ui::*;
 use super::*;
@@ -30,6 +31,19 @@ impl Workspace {
             }
             None => self.focus.focus(window),
         }
+    }
+
+    /// ⌘ F: in the file showing when the tab is a file's, else in the thread.
+    pub(super) fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(TabKind::File(path)) = self.tabs.get(self.active).map(|t| &t.kind)
+            && let Some(edit) = self.edits.get(path)
+        {
+            // The editor's own find, which it opens when it has the keys.
+            edit.input.update(cx, |s, cx| s.focus(window, cx));
+            window.dispatch_action(Box::new(gpui_component::input::Search), cx);
+            return;
+        }
+        self.open_thread_find(window, cx);
     }
 
     pub(super) fn open_thread_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -368,6 +368,7 @@ impl Workspace {
             .child(
                 div()
                     .id("file-editor")
+                    .debug_selector(|| "file-editor".into())
                     .flex_1()
                     .min_h_0()
                     .editor_font()

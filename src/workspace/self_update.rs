@@ -100,7 +100,11 @@ impl Workspace {
                     .stderr(Stdio::null())
                     .spawn();
                 match reopen {
-                    Ok(_) => cx.quit(),
+                    Ok(waiting) => {
+                        // Quitting stops what the app started: not this.
+                        crate::reap::spare(waiting.id());
+                        cx.quit()
+                    }
                     Err(e) => s.show_toast("Installed, but couldn't restart", Some(e.to_string().into()), None, cx),
                 }
             });
