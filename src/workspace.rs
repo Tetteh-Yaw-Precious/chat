@@ -591,10 +591,14 @@ impl Workspace {
                 project.threads = store.load(project, &settings.agents, settings.agent, &mut next_thread);
             }
         }
+        // Open where the app was last; failing that, on the first real project
+        // when there is one.
+        let last_open = settings.last_open.clone();
+        let project =
+            last_open.as_ref().and_then(|l| projects.iter().position(|p| p.key() == l.project)).unwrap_or(projects.len().min(2) - 1);
         let mut workspace = Self {
             focus: cx.focus_handle(),
-            // Open on the first real project when there is one.
-            project: projects.len().min(2) - 1,
+            project,
             settings,
             projects,
             thread: 0,
@@ -795,12 +799,14 @@ impl Workspace {
         workspace.listen_for_worktrees(cx);
         workspace.watch_prototypes(cx);
         workspace.watch_thread_servers(cx);
-        // Reopen where things were left: the project's latest thread.
-        if workspace.current_project().threads.is_empty() {
-            workspace.start_thread(cx);
-        } else {
-            let first = workspace.first_listed();
-            workspace.select_thread(first, cx);
+        // Reopen where things were left: the thread that was on show, or the
+        // project's latest when that one was never saved or is gone.
+        let threads = &workspace.current_project().threads;
+        let resumed = last_open.and_then(|l| l.thread).and_then(|id| threads.iter().position(|t| t.stored == Some(id)));
+        match resumed {
+            Some(at) => workspace.select_thread(at, cx),
+            None if threads.is_empty() => workspace.start_thread(cx),
+            None => workspace.select_thread(workspace.first_listed(), cx),
         }
         workspace.start_git_watch(window, cx);
         workspace.listen_for_notification_clicks(window, cx);
@@ -1023,6 +1029,7 @@ impl Workspace {
             })
             .detach();
         }
+        self.remember_place();
         self.selection.borrow_mut().clear();
         self.active = 0;
         if self.projects[self.project].threads.get(index).is_some_and(|t| !t.unloaded) {
@@ -1388,7 +1395,18 @@ impl Workspace {
         let plan = store.plan(&mut self.projects, &self.settings.agents);
         let writer = store.writer();
         self.unload_put_away(&plan.untouched());
+        // A new thread has its id from its first save.
+        self.remember_place();
         Some((writer, plan))
+    }
+    /// Note the project and thread on show in settings, for the next launch
+    /// to open on. Written only when it changed.
+    fn remember_place(&mut self) {
+        let place = crate::settings::LastOpen { project: self.current_project().key(), thread: self.current_thread().and_then(|t| t.stored) };
+        if self.settings.last_open.as_ref() != Some(&place) {
+            self.settings.last_open = Some(place);
+            let _ = self.settings.save();
+        }
     }
     fn save_now(&mut self) {
         if let Some((writer, plan)) = self.save_plan()

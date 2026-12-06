@@ -1899,6 +1899,48 @@ fn threads_load_when_opened(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// A restart opens on the project and thread that were on show, not the
+/// first project's latest thread.
+#[gpui::test]
+fn restart_resumes_the_last_project_and_thread(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    {
+        let mut d = boot(cx, &config);
+        d.settle();
+        for (n, at) in [("older", 1_000), ("newer", 2_000)] {
+            d.act(|s, _| {
+                s.next_thread += 1;
+                let mut t = crate::model::Thread::new(s.next_thread, 0);
+                t.title = n.into();
+                t.blocks.push(Block::User(Message { text: format!("the {n} one").into(), at: Some(at) }));
+                t.mark_active(at);
+                s.projects[s.project].threads.push(t);
+            });
+        }
+        d.act(|s, cx| {
+            s.save_now();
+            let older = s.current_project().threads.iter().position(|t| t.title.as_ref() == "older").unwrap();
+            s.select_thread(older, cx);
+        });
+    }
+    let place = |d: &mut Driver| d.read(|s| (s.project, s.current_thread().map(|t| t.title.to_string())));
+    {
+        let mut d = boot(cx, &config);
+        d.settle();
+        let (at, title) = place(&mut d);
+        assert_eq!(title.as_deref(), Some("older"), "the thread that was on show, not the latest");
+        assert!(d.read(|s| s.current_project().path.is_some()) && at > 0);
+        // Chats, on a thread never written to.
+        d.act(|s, cx| s.select_project(0, cx));
+    }
+    let mut d = boot(cx, &config);
+    d.settle();
+    assert_eq!(place(&mut d).0, 0, "the project that was on show");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// A search result picked from the thread list opens its thread at the
 /// paragraph it came from, scrolled into view and lit for a moment.
 #[gpui::test]

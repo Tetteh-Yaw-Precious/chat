@@ -161,6 +161,19 @@ pub struct Settings {
     /// on before any pick, by agent name, so projects with no picks keep it.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub base_picks: BTreeMap<String, Picks>,
+    /// Where the app was last, to open there again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_open: Option<LastOpen>,
+}
+
+/// The project and thread on show: the project by what its threads are filed
+/// under (empty for chats), the thread by its id in the database. A thread
+/// never written to has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastOpen {
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<i64>,
 }
 
 /// Setting choices as (id, value).

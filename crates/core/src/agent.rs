@@ -644,8 +644,11 @@ are drawn. Do this only when seeing the image helps the user, not for every imag
 The app has a browser tab beside the chat that the user sees too. Use the chat server's browser tools \
 (browser_open, browser_reload, browser_screenshot, browser_console, browser_eval) to look at web work you're doing: \
 open the dev server or the HTML file, reload after changes, and check screenshots and console errors before saying \
-a change looks right. The user may also send annotations: comments pinned to elements of a page, with the element's \
-selector, markup, styles and a picture of it.
+a change looks right. Don't rely on this browser alone: it is the first place to look, not the only one. When it \
+can't do what the work needs (a page it won't load, an interaction or browser feature it lacks, a result you can't \
+trust), use anything outside the chat app instead, such as another browser, a headless browser like Playwright, \
+or command-line tools, and say what you used. The user may also send annotations: comments pinned to elements of a \
+page, with the element's selector, markup, styles and a picture of it.
 
 When the user asks for screens, mockups, a prototype or a design to look at (for example \"design the screens for a \
 recipe app\"), make them on a prototyping canvas rather than as loose files: call canvas_create (or canvas_open to \
