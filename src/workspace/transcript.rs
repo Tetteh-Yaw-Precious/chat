@@ -392,14 +392,71 @@ impl Workspace {
                     })),
             );
         }
-        row()
+        let open = self.open_thoughts.contains(&key);
+        let group = SharedString::from(format!("thought-row-{thread}-{block}"));
+        let line = row()
+            .id(SharedString::from(format!("thought-line-{thread}-{block}")))
+            .group(group.clone())
             .h(px(25.))
             .gap(px(8.))
             .items_center()
+            .cursor_pointer()
             .text_size(px(crate::theme::scaled_ui(12.5)))
             .text_color(rgb(colors.muted))
             .child(markers)
-            .child(one_line(lines[selected].clone(), 19.).flex_1().min_w_0())
+            .child(if open {
+                one_line("Thought", 19.).flex_1().min_w_0()
+            } else {
+                one_line(lines[selected].clone(), 19.).flex_1().min_w_0()
+            })
+            // The chevron shows on hover, and stays while the thought is open.
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(!open, |s| s.opacity(0.).group_hover(group, |s| s.opacity(1.)))
+                    .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(rgb(colors.quiet))),
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                if !s.open_thoughts.remove(&key) {
+                    s.open_thoughts.insert(key);
+                }
+                cx.notify();
+            }));
+        if !open {
+            return div().child(line);
+        }
+        // Opened: every line of the thought, wrapped, hung off a thread that
+        // drops from the markers and curls into the last line.
+        let size = crate::theme::scaled_ui(12.5);
+        let thread = rgb(colors.border);
+        let count = lines.len();
+        let mut body = col()
+            .mt(px(-4.))
+            .mb_2()
+            .ml(px(2.))
+            .text_size(px(size))
+            .line_height(relative(1.5))
+            .text_color(rgb(colors.muted));
+        for (i, text) in lines.into_iter().enumerate() {
+            let top = if i == 0 { 4. } else { 0. };
+            let last = i + 1 == count;
+            let rule = div().absolute().left_0().top_0().w(px(12.)).border_l_1().border_color(thread);
+            body = body.child(
+                div()
+                    .relative()
+                    .pl(px(18.))
+                    .pt(px(top))
+                    .when(!last, |s| s.pb(px(4.)))
+                    .child(if last {
+                        // The curl lands level with the middle of the line's first row.
+                        rule.h(px(top + size * 0.75)).border_b_1().rounded_bl(px(10.))
+                    } else {
+                        rule.bottom_0()
+                    })
+                    .child(text),
+            );
+        }
+        col().child(line).child(body)
     }
 
     /// A file path as a mono name and a quiet folder, relative to the project:

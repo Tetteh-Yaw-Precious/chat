@@ -372,6 +372,8 @@ pub struct Workspace {
     /// created only after hovering, so a growing block otherwise follows its
     /// newest line automatically.
     thought_selection: HashMap<(usize, usize), usize>,
+    /// Thought blocks opened to show their whole text, by thread and block.
+    open_thoughts: HashSet<(usize, usize)>,
     /// Threads with a running agent, least recently shown first.
     live: Vec<usize>,
     /// A save is already scheduled.
@@ -701,6 +703,7 @@ impl Workspace {
             open_tools: HashSet::new(),
             open_summaries: HashSet::new(),
             thought_selection: HashMap::new(),
+            open_thoughts: HashSet::new(),
             live: Vec::new(),
             saving: false,
             git_snapshots: HashMap::new(),
