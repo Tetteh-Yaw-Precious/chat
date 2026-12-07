@@ -1889,6 +1889,91 @@ fn finds_text_in_the_thread(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// A long thread lays out only the rows in view: it opens at its end and
+/// stays there as output streams in; scrolled back, it holds its place as more
+/// comes; and find reaches a match far out of view, scrolling it in.
+#[gpui::test]
+fn a_long_thread_lays_out_only_what_is_in_view(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let blocks = 1200;
+    d.act(|s, cx| {
+        s.start_thread(cx);
+        let thread = s.current_thread_mut().unwrap();
+        thread.blocks.push(Block::User(Message { text: "Tell me everything".into(), at: None }));
+        for n in 1..blocks {
+            let line = if n == 7 { "The lighthouse keeper woke.".to_string() } else { format!("Paragraph {n} says nothing much.") };
+            thread.blocks.push(Block::Text(line));
+        }
+    });
+    d.settle();
+    let laid_out = |d: &mut Driver, block: usize| d.read(|s| s.selection.borrow().laid_out(block));
+    let drawn = |d: &mut Driver| d.read(|s| (0..s.current_thread().unwrap().blocks.len()).filter(|b| s.selection.borrow().laid_out(*b)).count());
+    assert!(laid_out(&mut d, blocks - 1), "it opens at its end");
+    assert!(!laid_out(&mut d, 0), "the start isn't laid out");
+    assert!(drawn(&mut d) < 100, "only what's in view is laid out, not {}", drawn(&mut d));
+
+    // Pinned to the end, new output stays in view.
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::Text("And one more thing.".into()));
+        cx.notify();
+    });
+    d.settle();
+    assert!(laid_out(&mut d, blocks), "the end is followed");
+
+    // Scrolled back to the start, more output doesn't move the view.
+    d.act(|s, cx| {
+        s.follow = false;
+        s.transcript.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    });
+    d.settle();
+    assert!(laid_out(&mut d, 0) && !laid_out(&mut d, blocks), "the start is in view");
+    let at = d.read(|s| s.transcript.offset().y);
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::Text("Still going.".into()));
+        cx.notify();
+    });
+    d.settle();
+    assert_eq!(d.read(|s| s.transcript.offset().y), at, "the view holds its place");
+    assert!(laid_out(&mut d, 0));
+
+    // Find counts matches never laid out, and steps to them.
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::Text("A lighthouse at the very end.".into()));
+        cx.notify();
+    });
+    d.settle();
+    let composer = d.read(|s| s.composer.clone());
+    d.cx.update(|window, cx| composer.update(cx, |c, cx| c.focus(window, cx)));
+    d.keys("cmd-f");
+    d.keys("l i g h t h o u s e");
+    d.settle();
+    let count = |d: &mut Driver| d.read(|s| s.thread_find_count());
+    assert_eq!(count(&mut d), Some((Some(0), 2)), "both matches, the one in view current");
+    d.keys("enter");
+    d.settle();
+    assert_eq!(count(&mut d), Some((Some(1), 2)));
+    let last = d.read(|s| s.current_thread().unwrap().blocks.len() - 1);
+    assert!(laid_out(&mut d, last), "the far match is scrolled in");
+    let shown = d.read(|s| {
+        let selection = s.selection.borrow();
+        let current = selection.find.as_ref().and_then(|f| f.current).unwrap();
+        let (at, _) = selection.position(current).unwrap();
+        let view = s.transcript.bounds();
+        current.0.0 == last && at.y >= view.top() && at.y <= view.bottom()
+    });
+    assert!(shown, "and lit in view");
+    d.keys("enter");
+    d.settle();
+    assert_eq!(count(&mut d), Some((Some(0), 2)), "wrapping back to the start");
+    assert!(laid_out(&mut d, 7));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// After a restart, only the thread on show has its blocks read in; another
 /// is read when opened, and let go of again once put away and saved.
 #[gpui::test]

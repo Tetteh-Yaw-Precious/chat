@@ -318,7 +318,12 @@ pub struct Workspace {
     commands_dismissed: bool,
     /// Empty the composer on the next render, outside the action that sent it.
     clear_composer: bool,
-    transcript: ScrollHandle,
+    transcript: chat::Transcript,
+    /// The rows the transcript list was last told about (see `chat::Shown`).
+    shown: std::cell::RefCell<chat::Shown>,
+    /// The find bar's match on its way into view, and frames left to wait
+    /// for it to be drawn (see `find::resolve_find`).
+    find_target: std::cell::Cell<Option<(find::Hit, u8)>>,
     subagent_scroll: ScrollHandle,
     /// Keep the transcript pinned to its end as output streams in. Scrolling up
     /// lets go; scrolling back to the end, sending, or switching threads takes hold again.
@@ -672,7 +677,9 @@ impl Workspace {
             git_changes_scroll: ScrollHandle::new(),
             commands_dismissed: false,
             clear_composer: false,
-            transcript: ScrollHandle::new(),
+            transcript: chat::Transcript::new(),
+            shown: Default::default(),
+            find_target: Default::default(),
             subagent_scroll: ScrollHandle::new(),
             follow: true,
             holding_transcript: None,
@@ -732,7 +739,7 @@ impl Workspace {
             git_fetching: false,
             amend_drop: HashSet::new(),
             git_repo: None,
-            selection: Rc::default(),
+            selection: Rc::new(std::cell::RefCell::new(select::Selection::keeping_texts())),
             quote_marks: Vec::new(),
             comment: None,
             line_selection: None,
