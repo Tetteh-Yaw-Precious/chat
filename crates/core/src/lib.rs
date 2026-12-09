@@ -13,6 +13,8 @@ pub mod missions;
 pub mod model;
 pub mod notify;
 pub mod pasteboard;
+pub mod project_icon;
+pub mod project_search;
 pub mod reap;
 pub mod remote;
 pub mod settings;

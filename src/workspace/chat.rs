@@ -59,6 +59,12 @@ pub(super) struct Shown {
     thread: Option<usize>,
     pub(super) rows: Vec<super::transcript::Row>,
     sizes: (u32, u32),
+    /// Where each thread's transcript was left, for those scrolled back from
+    /// their end, so going back to one finds the same place. For as long as
+    /// the app runs.
+    places: HashMap<usize, ListOffset>,
+    /// A thread's place to go back to once its rows are next laid out.
+    restore: Option<(usize, ListOffset)>,
 }
 
 impl Workspace {
@@ -153,6 +159,8 @@ impl Workspace {
                 // Dragging over text selects it; ⌘ C copies it.
                 .on_mouse_down(MouseButton::Left, cx.listener(|s, e: &MouseDownEvent, window, cx| {
                     s.line_selection = None;
+                    // Code selected in a pane gives way, or ⌘ C would copy it instead.
+                    s.code_text.borrow_mut().clear();
                     if s.selection.borrow_mut().press(e.position, e.click_count, e.modifiers.shift) {
                         // Away from the composer, so ⌘ C reaches the transcript.
                         s.focus.focus(window);
@@ -259,7 +267,41 @@ impl Workspace {
             let same_end = old.iter().rev().zip(new.iter().rev()).take(most).take_while(|(a, b)| a == b).count();
             list.splice(same_start..old.len() - same_end, new.len() - same_end - same_start);
         }
-        *shown = Shown { thread: Some(thread.id), rows, sizes };
+        // Back where this thread was left, now its rows are there to scroll among.
+        if let Some((id, top)) = shown.restore.take()
+            && id == thread.id
+        {
+            list.scroll_to(top);
+        }
+        shown.thread = Some(thread.id);
+        shown.rows = rows;
+        shown.sizes = sizes;
+    }
+
+    /// Note where the current thread's transcript sits, so coming back to it
+    /// finds the same place. Nothing to keep when it follows the end.
+    pub(super) fn stash_transcript_place(&self) {
+        let Some(id) = self.current_thread().map(|t| t.id) else { return };
+        let mut shown = self.shown.borrow_mut();
+        // The list shows another thread (the chat tab hasn't drawn since a
+        // switch), or hasn't yet gone back to this one's place: what's kept stands.
+        if shown.thread != Some(id) || shown.restore.is_some_and(|(r, _)| r == id) {
+            return;
+        }
+        if self.follow {
+            shown.places.remove(&id);
+        } else {
+            let top = self.transcript.0.logical_scroll_top();
+            shown.places.insert(id, top);
+        }
+    }
+
+    /// Go back to where thread `id` was left when its rows are next laid out.
+    /// False when there's no such place: it was following its end.
+    pub(super) fn restore_transcript_place(&self, id: usize) -> bool {
+        let mut shown = self.shown.borrow_mut();
+        shown.restore = shown.places.get(&id).map(|top| (id, *top));
+        shown.restore.is_some()
     }
 
     /// Item `ix` of the transcript list: a row in the column, or after the

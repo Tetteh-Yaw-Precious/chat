@@ -1,7 +1,17 @@
 //! The ⌘ K panel: one box to jump to a tab, a thread or a project, or to run
 //! any of the app's commands. With nothing typed it offers the open tabs, the
 //! threads touched last and every command; typing ranks them all together.
+//! Starting with `#` searches the project's symbols instead, and `@` the
+//! current file's, through its language servers.
 use super::{ui::*, *};
+use crate::lsp::Client;
+use futures::FutureExt;
+use lsp_types::{
+    DocumentSymbolParams, DocumentSymbolResponse, OneOf, Range as LspRange, SymbolKind, TextDocumentIdentifier, WorkspaceSymbolParams,
+    WorkspaceSymbolResponse,
+    request::{DocumentSymbolRequest, WorkspaceSymbolRequest},
+};
+use std::sync::Arc;
 use crate::icons::Glyph;
 use gpui_component::{Icon, IconName, input::{Input, InputState}, kbd::Kbd, scroll::ScrollableElement};
 
@@ -9,26 +19,203 @@ use gpui_component::{Icon, IconName, input::{Input, InputState}, kbd::Kbd, scrol
 const SHOWN: usize = 40;
 /// Threads offered with nothing typed.
 const RECENT_THREADS: usize = 6;
+/// A row's height in the list.
+const ROW: f32 = 30.;
+/// The most the list may take of the panel's height, below the box to type in.
+const LIST_MAX: f32 = 398.;
+/// How long typing rests before the servers are asked.
+pub(super) const SYMBOL_DELAY: Duration = Duration::from_millis(120);
+/// How long a search waits for a server that's still starting.
+const SERVER_WAIT: Duration = Duration::from_secs(60);
 
 pub(super) struct Launcher {
     pub input: Entity<InputState>,
     pub open: bool,
     pub selected: usize,
     pub scroll: ScrollHandle,
+    pub symbols: Symbols,
+}
+
+/// Symbols the servers found for what's typed after `#` or `@`.
+#[derive(Default)]
+pub(super) struct Symbols {
+    /// What `found` answers: `#` and the query, or `@` and the file.
+    key: Option<String>,
+    pub found: Rc<Vec<Found>>,
+    /// Which of `found` to list for what's typed, best first. Kept, not
+    /// worked out each frame: a file can have thousands.
+    pub shown: Rc<Vec<usize>>,
+    /// The list draws only the rows in view.
+    pub scroll: UniformListScrollHandle,
+    /// Why there's nothing to list (yet).
+    pub note: Option<SharedString>,
+    task: Option<Task<()>>,
+}
+
+#[derive(Clone)]
+pub(super) struct Found {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub container: Option<String>,
+    /// The server that found it, which knows its positions' encoding.
+    pub server: u64,
+    pub path: PathBuf,
+    pub range: LspRange,
+    /// What it is and where, as listed after its name.
+    pub detail: SharedString,
+}
+
+/// What the box is searching, by the first character typed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode<'a> {
+    Everything(&'a str),
+    Workspace(&'a str),
+    File(&'a str),
+}
+
+fn mode(value: &str) -> Mode<'_> {
+    let value = value.trim_start();
+    if let Some(rest) = value.strip_prefix('#') {
+        Mode::Workspace(rest.trim())
+    } else if let Some(rest) = value.strip_prefix('@') {
+        Mode::File(rest.trim())
+    } else {
+        Mode::Everything(value)
+    }
+}
+
+fn kind_name(kind: SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::FILE => "file",
+        SymbolKind::MODULE => "module",
+        SymbolKind::NAMESPACE => "namespace",
+        SymbolKind::PACKAGE => "package",
+        SymbolKind::CLASS => "class",
+        SymbolKind::METHOD => "method",
+        SymbolKind::PROPERTY => "property",
+        SymbolKind::FIELD => "field",
+        SymbolKind::CONSTRUCTOR => "constructor",
+        SymbolKind::ENUM => "enum",
+        SymbolKind::INTERFACE => "interface",
+        SymbolKind::FUNCTION => "function",
+        SymbolKind::VARIABLE => "variable",
+        SymbolKind::CONSTANT => "constant",
+        SymbolKind::STRING => "string",
+        SymbolKind::NUMBER => "number",
+        SymbolKind::BOOLEAN => "boolean",
+        SymbolKind::ARRAY => "array",
+        SymbolKind::OBJECT => "object",
+        SymbolKind::KEY => "key",
+        SymbolKind::NULL => "null",
+        SymbolKind::ENUM_MEMBER => "variant",
+        SymbolKind::STRUCT => "struct",
+        SymbolKind::EVENT => "event",
+        SymbolKind::OPERATOR => "operator",
+        SymbolKind::TYPE_PARAMETER => "type parameter",
+        _ => "symbol",
+    }
+}
+
+/// A symbol kind's mark and colour, alike for kinds alike: callables blue,
+/// types amber, contracts green, enums orange, constants pink, values rose.
+fn kind_look(kind: SymbolKind, colors: Palette) -> (Icon, u32) {
+    match kind {
+        SymbolKind::FUNCTION | SymbolKind::METHOD | SymbolKind::CONSTRUCTOR | SymbolKind::OPERATOR => (Glyph::SquareFunction.into(), colors.blue),
+        SymbolKind::CLASS | SymbolKind::STRUCT | SymbolKind::OBJECT => (Glyph::Package.into(), colors.amber),
+        SymbolKind::INTERFACE => (Glyph::Diamond.into(), colors.green),
+        SymbolKind::TYPE_PARAMETER => (Glyph::TypeParam.into(), colors.green),
+        SymbolKind::ENUM => (Glyph::List.into(), colors.orange),
+        SymbolKind::ENUM_MEMBER => (Glyph::CircleDot.into(), colors.orange),
+        SymbolKind::CONSTANT | SymbolKind::STRING | SymbolKind::NUMBER | SymbolKind::BOOLEAN | SymbolKind::NULL => (Glyph::Pi.into(), colors.pink),
+        SymbolKind::FIELD | SymbolKind::PROPERTY | SymbolKind::KEY | SymbolKind::EVENT => (Glyph::Tag.into(), colors.rose),
+        SymbolKind::VARIABLE | SymbolKind::ARRAY => (Glyph::Variable.into(), colors.rose),
+        SymbolKind::MODULE | SymbolKind::NAMESPACE | SymbolKind::PACKAGE => (Glyph::Braces.into(), colors.muted),
+        SymbolKind::FILE => (Glyph::FileCode.into(), colors.muted),
+        _ => (Glyph::Tag.into(), colors.muted),
+    }
+}
+
+/// A workspace search's answer, flattened.
+fn from_workspace(server: u64, found: Option<WorkspaceSymbolResponse>) -> Vec<Found> {
+    match found {
+        None => Vec::new(),
+        Some(WorkspaceSymbolResponse::Flat(symbols)) => symbols
+            .into_iter()
+            .filter_map(|s| {
+                let path = crate::lsp::path(&s.location.uri)?;
+                Some(Found { name: s.name, kind: s.kind, container: s.container_name, server, path, range: s.location.range, detail: SharedString::default() })
+            })
+            .collect(),
+        Some(WorkspaceSymbolResponse::Nested(symbols)) => symbols
+            .into_iter()
+            .filter_map(|s| {
+                // A symbol without a range has to be resolved first; its file's top will do.
+                let (uri, range) = match s.location {
+                    OneOf::Left(l) => (l.uri, l.range),
+                    OneOf::Right(l) => (l.uri, LspRange::default()),
+                };
+                let path = crate::lsp::path(&uri)?;
+                Some(Found { name: s.name, kind: s.kind, container: s.container_name, server, path, range, detail: SharedString::default() })
+            })
+            .collect(),
+    }
+}
+
+/// A file's symbols in the order they appear, nested ones named by what holds them.
+fn from_document(server: u64, path: &Path, found: Option<DocumentSymbolResponse>) -> Vec<Found> {
+    fn walk(server: u64, path: &Path, container: Option<&str>, symbols: Vec<lsp_types::DocumentSymbol>, out: &mut Vec<Found>) {
+        for s in symbols {
+            out.push(Found {
+                name: s.name.clone(),
+                kind: s.kind,
+                container: container.map(str::to_string),
+                server,
+                path: path.to_path_buf(),
+                range: s.selection_range,
+                detail: SharedString::default(),
+            });
+            if let Some(children) = s.children {
+                walk(server, path, Some(&s.name), children, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    match found {
+        None => {}
+        Some(DocumentSymbolResponse::Flat(symbols)) => {
+            out = symbols
+                .into_iter()
+                .map(|s| Found {
+                    name: s.name,
+                    kind: s.kind,
+                    container: s.container_name,
+                    server,
+                    path: path.to_path_buf(),
+                    range: s.location.range,
+                    detail: SharedString::default(),
+                })
+                .collect();
+        }
+        Some(DocumentSymbolResponse::Nested(symbols)) => walk(server, path, None, symbols, &mut out),
+    }
+    out.sort_by_key(|f| (f.range.start.line, f.range.start.character));
+    out
 }
 
 impl Launcher {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tabs, threads and commands…"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tabs, threads and commands, # for symbols, @ in this file…"));
         cx.subscribe(&input, |s, _, e: &gpui_component::input::InputEvent, cx| {
             if let gpui_component::input::InputEvent::Change = e {
                 s.launcher.selected = 0;
                 s.launcher.scroll.scroll_to_item(0);
+                s.refresh_symbols(cx);
+                s.rank_symbols(cx);
                 cx.notify();
             }
         })
         .detach();
-        Self { input, open: false, selected: 0, scroll: ScrollHandle::new() }
+        Self { input, open: false, selected: 0, scroll: ScrollHandle::new(), symbols: Symbols::default() }
     }
 }
 
@@ -39,6 +226,8 @@ enum Target {
     /// A thread by its project's index and its own id.
     Thread(usize, usize),
     Project(usize),
+    /// A symbol: the server that found it, its file and where it is there.
+    Symbol(u64, PathBuf, LspRange),
 }
 
 struct Item {
@@ -57,6 +246,8 @@ fn commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
         ("Open Terminal", Glyph::Terminal.into(), Box::new(OpenTerminal)),
         ("Open Browser", Glyph::Globe.into(), Box::new(OpenBrowser)),
         ("Go to File", IconName::Search.into(), Box::new(FindInFiles)),
+        ("Go to Symbol", Glyph::Braces.into(), Box::new(GoToSymbol)),
+        ("Go to Symbol in File", Glyph::Braces.into(), Box::new(GoToSymbolInFile)),
         ("Find in Thread", IconName::Search.into(), Box::new(FindInThread)),
         ("Add Project", Glyph::FolderPlus.into(), Box::new(AddProject)),
         ("Show Context", Glyph::Gauge.into(), Box::new(ShowContext)),
@@ -117,7 +308,22 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Open the panel with `prefix` typed, as for symbols (`#`, `@`).
+    pub(super) fn open_launcher_with(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.launcher.open {
+            self.open_launcher(window, cx);
+        }
+        self.launcher.input.update(cx, |s, cx| {
+            s.set_value(prefix.to_string(), window, cx);
+            s.focus(window, cx);
+        });
+        self.refresh_symbols(cx);
+        self.rank_symbols(cx);
+        cx.notify();
+    }
+
     pub(super) fn close_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.launcher.symbols = Symbols::default();
         self.launcher.open = false;
         self.give_back_focus(window, cx);
         cx.notify();
@@ -125,6 +331,9 @@ impl Workspace {
 
     /// Everything the panel offers for what's typed, best first.
     fn launcher_items(&self, cx: &App) -> Vec<Item> {
+        if self.symbol_mode(cx) {
+            return Vec::new();
+        }
         let query: Vec<char> = self.launcher.input.read(cx).value().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
         let many_projects = self.projects.len() > 1;
         let mut items = Vec::new();
@@ -170,27 +379,38 @@ impl Workspace {
     }
 
     pub(super) fn launcher_step(&mut self, step: isize, cx: &mut Context<Self>) {
-        let n = self.launcher_items(cx).len();
+        let symbols = self.symbol_mode(cx);
+        let n = if symbols { self.launcher.symbols.shown.len() } else { self.launcher_items(cx).len() };
         if n == 0 {
             return;
         }
         self.launcher.selected = (self.launcher.selected as isize + step).rem_euclid(n as isize) as usize;
-        self.launcher.scroll.scroll_to_item(self.launcher.selected);
+        if symbols {
+            self.launcher.symbols.scroll.scroll_to_item(self.launcher.selected, ScrollStrategy::Top);
+        } else {
+            self.launcher.scroll.scroll_to_item(self.launcher.selected);
+        }
         cx.notify();
     }
 
     pub(super) fn launcher_pick(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let mut items = self.launcher_items(cx);
         let index = index.unwrap_or(self.launcher.selected);
-        if index >= items.len() {
-            return;
-        }
-        let item = items.swap_remove(index);
+        let target = if self.symbol_mode(cx) {
+            let symbols = &self.launcher.symbols;
+            let Some(f) = symbols.shown.get(index).map(|&i| &symbols.found[i]) else { return };
+            Target::Symbol(f.server, f.path.clone(), f.range)
+        } else {
+            let mut items = self.launcher_items(cx);
+            if index >= items.len() {
+                return;
+            }
+            items.swap_remove(index).target
+        };
         // What's picked decides where focus goes; what had it may not be
         // showing any more.
         self.return_focus = Some(self.focus.clone());
         self.close_launcher(window, cx);
-        match item.target {
+        match target {
             Target::Command(action) => window.dispatch_action(action, cx),
             Target::Tab(id) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
@@ -205,6 +425,10 @@ impl Workspace {
                 }
             }
             Target::Project(project) => self.select_project(project, cx),
+            Target::Symbol(server, path, range) => {
+                let origin = self.here(cx);
+                self.jump(server, origin, path, range, cx);
+            }
         }
         cx.notify();
     }
@@ -243,9 +467,26 @@ impl Workspace {
                 .on_click(cx.listener(move |s, _, window, cx| s.launcher_pick(Some(i), window, cx)));
             list = list.child(col().children(heading).child(row));
         }
-        if items.is_empty() {
-            list = list.child(label(colors, "Nothing matches.").px_3().py_2().text_color(rgb(colors.muted)));
+        let symbols = self.symbol_mode(cx);
+        if symbols && !self.launcher.symbols.shown.is_empty() {
+            return self.launcher_frame(self.symbol_list(cx), colors, cx);
         }
+        if items.is_empty() {
+            let note = if symbols { self.launcher.symbols.note.clone() } else { None };
+            list = list.child(label(colors, note.unwrap_or("Nothing matches.".into())).px_3().py_2().text_color(rgb(colors.muted)));
+        }
+        let list = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(div().id("launcher-items").size_full().overflow_y_scroll().map(own_axis).track_scroll(&self.launcher.scroll).child(list))
+            .vertical_scrollbar(&self.launcher.scroll)
+            .into_any_element();
+        self.launcher_frame(list, colors, cx)
+    }
+
+    /// The panel around a list: the box to type in above it.
+    fn launcher_frame(&self, list: AnyElement, colors: Palette, cx: &mut Context<Self>) -> AnyElement {
         div()
             .absolute()
             .inset_0()
@@ -284,22 +525,262 @@ impl Workspace {
                                     .prefix(icon(IconName::Search).text_color(rgb(colors.muted))),
                             ),
                     )
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .child(div().id("launcher-items").size_full().overflow_y_scroll().map(own_axis).track_scroll(&self.launcher.scroll).child(list))
-                            .vertical_scrollbar(&self.launcher.scroll),
-                    ),
+                    .child(list),
             )
             .into_any_element()
     }
 }
 
+// ── Symbols ─────────────────────────────────────────────────────────────────
+
+impl Workspace {
+    /// The file `@` searches: the one in the current tab.
+    fn symbol_file(&self) -> Option<PathBuf> {
+        match &self.tabs.get(self.active)?.kind {
+            TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    /// Ready servers working on the current project, and the name of one
+    /// still on its way, if any.
+    fn project_servers(&self) -> (Vec<(u64, Arc<Client>)>, Option<String>) {
+        let roots = self.current_project().roots();
+        let ours = |root: &Path| roots.iter().any(|r| root.starts_with(r) || r.starts_with(root));
+        let mut ready = Vec::new();
+        let mut coming = None;
+        for (id, server) in self.servers.all.iter().filter(|(_, s)| ours(&s.root)) {
+            match (server.is_ready(), &server.client) {
+                (true, Some(client)) => ready.push((*id, client.clone())),
+                _ if matches!(server.status, crate::lsp::Status::Starting | crate::lsp::Status::Installing) => coming = Some(server.spec.name.clone()),
+                _ => {}
+            }
+        }
+        ready.sort_by_key(|(id, _)| *id);
+        (ready, coming)
+    }
+
+    /// The ready server with `path` open, and one on its way.
+    fn file_server(&self, path: &Path) -> (Option<(u64, Arc<Client>)>, Option<String>) {
+        let mut coming = None;
+        for (id, server) in self.servers.all.iter().filter(|(_, s)| s.has(path)) {
+            match (server.is_ready(), &server.client) {
+                (true, Some(client)) => return (Some((*id, client.clone())), None),
+                _ if matches!(server.status, crate::lsp::Status::Starting | crate::lsp::Status::Installing) => coming = Some(server.spec.name.clone()),
+                _ => {}
+            }
+        }
+        (None, coming)
+    }
+
+    /// Ask the servers again when what's typed calls for it: each workspace
+    /// query, or each file's symbols once (they're filtered here).
+    pub(super) fn refresh_symbols(&mut self, cx: &mut Context<Self>) {
+        let value = self.launcher.input.read(cx).value().to_string();
+        let (key, query) = match mode(&value) {
+            Mode::Everything(_) => {
+                self.launcher.symbols = Symbols::default();
+                return;
+            }
+            Mode::Workspace(query) => (format!("#{query}"), query.to_string()),
+            Mode::File(_) => match self.symbol_file() {
+                Some(path) => (format!("@{}", path.display()), String::new()),
+                None => {
+                    self.launcher.symbols = Symbols { key: Some("@".into()), note: Some("Open a file to search its symbols.".into()), ..Default::default() };
+                    return;
+                }
+            },
+        };
+        if self.launcher.symbols.key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        let file = key.starts_with('@').then(|| self.symbol_file()).flatten();
+        let symbols = &mut self.launcher.symbols;
+        symbols.key = Some(key);
+        symbols.note = Some("Searching…".into());
+        // A file's list stays while its next is fetched; a query's goes stale.
+        if file.is_none() {
+            symbols.found = Rc::default();
+            symbols.shown = Rc::default();
+        }
+        if file.is_none() && query.is_empty() {
+            symbols.note = Some("Type a symbol's name.".into());
+            symbols.task = None;
+            return;
+        }
+        symbols.task = Some(cx.spawn(async move |this, cx| {
+            if file.is_none() {
+                cx.background_executor().timer(SYMBOL_DELAY).await;
+            }
+            // Wait for a server that's starting; say so meanwhile.
+            let started = std::time::Instant::now();
+            let servers = loop {
+                let Ok((ready, coming)) = this.update(cx, |s, _| match &file {
+                    Some(path) => {
+                        let (ready, coming) = s.file_server(path);
+                        (ready.into_iter().collect::<Vec<_>>(), coming)
+                    }
+                    None => s.project_servers(),
+                }) else {
+                    return;
+                };
+                if !ready.is_empty() {
+                    break ready;
+                }
+                let note: SharedString = match coming {
+                    Some(name) if started.elapsed() < SERVER_WAIT => format!("Waiting for {name}…").into(),
+                    _ if file.is_some() => "No language server for this file.".into(),
+                    _ => "No language server is running. Open a file of the project to start one.".into(),
+                };
+                let waiting = note.starts_with("Waiting");
+                if this.update(cx, |s, cx| {
+                    s.launcher.symbols.note = Some(note);
+                    cx.notify();
+                }).is_err() || !waiting {
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+            };
+            let asks = servers.into_iter().map(|(id, client)| match &file {
+                Some(path) => {
+                    let path = path.clone();
+                    let Some(uri) = crate::lsp::uri(&path) else { return futures::future::ready(Ok(Vec::new())).boxed_local() };
+                    let params = DocumentSymbolParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        work_done_progress_params: Default::default(),
+                        partial_result_params: Default::default(),
+                    };
+                    client.call::<DocumentSymbolRequest>(params).map(move |r| r.map(|found| from_document(id, &path, found))).boxed_local()
+                }
+                None => {
+                    let params = WorkspaceSymbolParams { query: query.clone(), work_done_progress_params: Default::default(), partial_result_params: Default::default() };
+                    client.call::<WorkspaceSymbolRequest>(params).map(move |r| r.map(|found| from_workspace(id, found))).boxed_local()
+                }
+            });
+            let answers = futures::future::join_all(asks).await;
+            this.update(cx, |s, cx| {
+                let mut found = Vec::new();
+                let mut failed = None;
+                for answer in answers {
+                    match answer {
+                        Ok(more) => found.extend(more),
+                        Err(e) => failed = Some(format!("{e:#}")),
+                    }
+                }
+                // The same symbol from two servers (or twice from one) shows once.
+                let mut seen = std::collections::HashSet::new();
+                found.retain(|f| seen.insert((f.path.clone(), f.range.start, f.name.clone())));
+                for f in &mut found {
+                    let line = f.range.start.line + 1;
+                    let place = if file.is_some() { line.to_string() } else { format!("{}:{line}", s.relative(&f.path)) };
+                    f.detail = match &f.container {
+                        Some(c) if !c.is_empty() => format!("{} in {c} · {place}", kind_name(f.kind)),
+                        _ => format!("{} · {place}", kind_name(f.kind)),
+                    }
+                    .into();
+                }
+                let symbols = &mut s.launcher.symbols;
+                symbols.note = Some(match failed {
+                    Some(e) if found.is_empty() => e.into(),
+                    _ => "No symbols match.".into(),
+                });
+                symbols.found = Rc::new(found);
+                s.launcher.selected = 0;
+                s.rank_symbols(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn symbol_mode(&self, cx: &App) -> bool {
+        !matches!(mode(&self.launcher.input.read(cx).value()), Mode::Everything(_))
+    }
+
+    /// Work out which symbols to list, and in what order, for what's typed.
+    pub(super) fn rank_symbols(&mut self, cx: &App) {
+        let value = self.launcher.input.read(cx).value().to_string();
+        let (query, file) = match mode(&value) {
+            Mode::Everything(_) => return,
+            Mode::Workspace(q) => (q, false),
+            Mode::File(q) => (q, true),
+        };
+        let query: Vec<char> = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+        let symbols = &mut self.launcher.symbols;
+        let mut ranked: Vec<(i32, usize)> = symbols
+            .found
+            .iter()
+            .enumerate()
+            // A server's fuzzy match may be looser than ours: keep its finds, after ours.
+            .filter_map(|(i, f)| match score(&query, &f.name) {
+                Some(s) => Some((s, i)),
+                None if !file => Some((i32::MIN, i)),
+                None => None,
+            })
+            .collect();
+        if !query.is_empty() {
+            ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+        }
+        symbols.shown = Rc::new(ranked.into_iter().map(|(_, i)| i).collect());
+        symbols.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    /// The symbols found, drawing only the rows in view.
+    fn symbol_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let symbols = &self.launcher.symbols;
+        let (found, shown) = (symbols.found.clone(), symbols.shown.clone());
+        let selected = self.launcher.selected.min(shown.len().saturating_sub(1));
+        let weak = cx.weak_entity();
+        // Tall enough for what's listed, up to what the panel has room for.
+        let height = (shown.len() as f32 * ROW + 8.).min(LIST_MAX);
+        let list = uniform_list("launcher-symbols", shown.len(), move |range, _, _| {
+            range
+                .map(|n| {
+                    let f = &found[shown[n]];
+                    let (glyph, tint) = kind_look(f.kind, colors);
+                    let weak = weak.clone();
+                    row()
+                        .id(("launcher-symbol", n))
+                        .debug_selector(move || format!("launcher-symbol:{n}"))
+                        .h(px(ROW))
+                        .mx_1()
+                        .px_2()
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(n == selected, |s| s.bg(rgb(colors.selected)))
+                        .when(n != selected, |s| s.hover(|s| s.bg(rgb(colors.hover))))
+                        .child(icon(glyph).text_color(rgb(tint)))
+                        // Its name in the code font, its whereabouts after in the interface's.
+                        .child(div().flex_shrink().min_w(px(40.)).truncate().mono_font().text_color(rgb(colors.text)).child(f.name.clone()))
+                        .child(div().flex_1().min_w_0().truncate().text_color(rgb(colors.quiet)).child(f.detail.clone()))
+                        .on_click(move |_, window, cx| {
+                            weak.update(cx, |s, cx| s.launcher_pick(Some(n), window, cx)).ok();
+                        })
+                })
+                .collect()
+        })
+        .track_scroll(symbols.scroll.clone())
+        .map(own_axis)
+        .py_1()
+        .size_full();
+        div().relative().flex_shrink_0().h(px(height)).child(list).vertical_scrollbar(&symbols.scroll).into_any_element()
+    }
+
+}
+
 #[cfg(test)]
 mod tests {
-    use super::score;
+    use super::{Mode, mode, score};
+
+    #[test]
+    fn prefixes_pick_what_to_search() {
+        assert_eq!(mode("term"), Mode::Everything("term"));
+        assert_eq!(mode("#twice"), Mode::Workspace("twice"));
+        assert_eq!(mode("  # twice "), Mode::Workspace("twice"));
+        assert_eq!(mode("@"), Mode::File(""));
+    }
 
     fn q(s: &str) -> Vec<char> {
         s.chars().collect()

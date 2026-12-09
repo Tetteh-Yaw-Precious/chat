@@ -1,7 +1,7 @@
 // The non-UI half lives in crates/core; re-exported here so `crate::agent`
 // and friends keep resolving across the app.
 use chat_core::{
-    agent, canvas, copy, editors, git, git_watch, graph, icons, lsp, missions, model, notify, pasteboard, reap, remote,
+    agent, canvas, copy, editors, git, git_watch, graph, icons, lsp, missions, model, notify, pasteboard, project_icon, reap, remote,
     settings, stats, store, worktree_tool,
 };
 use chat_widgets::{menu, theme};
@@ -67,8 +67,23 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("up", FoundUp, Some("FileFind > Input")),
         KeyBinding::new("down", FoundDown, Some("FileFind > Input")),
         KeyBinding::new("escape", CloseFileFind, Some("FileFind > Input")),
+        // Search across the project's files, in a tab of its own.
+        KeyBinding::new("cmd-shift-f", SearchProject, None),
+        KeyBinding::new("cmd-shift-f", SearchProject, Some("Composer > Input")),
+        KeyBinding::new("alt-cmd-c", SearchCase, Some("ProjectSearch")),
+        KeyBinding::new("alt-cmd-w", SearchWord, Some("ProjectSearch")),
+        KeyBinding::new("alt-cmd-x", SearchRegex, Some("ProjectSearch")),
+        KeyBinding::new("alt-cmd-r", SearchReplace, Some("ProjectSearch")),
+        KeyBinding::new("alt-cmd-f", SearchFilters, Some("ProjectSearch")),
+        KeyBinding::new("up", SearchUp, Some("ProjectSearchQuery > Input")),
+        KeyBinding::new("down", SearchDown, Some("ProjectSearchQuery > Input")),
+        KeyBinding::new("enter", SearchPick, Some("ProjectSearchQuery > Input")),
+        KeyBinding::new("enter", SearchReplaceAll, Some("ProjectSearchReplace > Input")),
+        KeyBinding::new("cmd-enter", SearchReplaceAll, Some("ProjectSearch")),
         // The ⌘ K panel: tabs, threads, projects and commands in one list.
         KeyBinding::new("cmd-k", OpenLauncher, None),
+        KeyBinding::new("cmd-t", GoToSymbol, None),
+        KeyBinding::new("cmd-r", GoToSymbolInFile, None),
         KeyBinding::new("enter", LauncherPick, Some("Launcher > Input")),
         KeyBinding::new("up", LauncherUp, Some("Launcher > Input")),
         KeyBinding::new("down", LauncherDown, Some("Launcher > Input")),
