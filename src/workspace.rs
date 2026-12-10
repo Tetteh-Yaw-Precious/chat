@@ -9,6 +9,7 @@ mod dev_servers;
 mod served;
 mod chat;
 mod comments;
+mod confetti;
 mod composer_view;
 mod commands;
 use chat_widgets::composer;
@@ -61,7 +62,7 @@ use crate::{
     store,
     menu::{self as popover, Menu},
     model::{Block, Project, ProjectId, Session, Thread, ThreadState, tilde},
-    settings::{ActivityMode, FollowUpMode, SaveMode, Settings, ThreadSort},
+    settings::{ActivityMode, Confetti, FollowUpMode, SaveMode, Settings, ThreadSort},
     theme::{MonoText, Palette, mono, palette},
 };
 use futures::StreamExt;
@@ -449,6 +450,8 @@ pub struct Workspace {
     written_commit_message: Option<(PathBuf, String)>,
     /// Which Git operation is running, so its button can say so.
     git_running: Option<GitRunning>,
+    /// Confetti flying after a push landed.
+    confetti: Option<confetti::Burst>,
     /// The stash a first click on Drop armed; a second click drops it.
     stash_drop_armed: Option<usize>,
     /// The section, staged or not, a first click on Discard all armed; a
@@ -772,6 +775,7 @@ impl Workspace {
             commit_writing: None,
             written_commit_message: None,
             git_running: None,
+            confetti: None,
             stash_drop_armed: None,
             discard_armed: None,
             amend: false,
@@ -2755,6 +2759,7 @@ impl Render for Workspace {
             .when(self.launcher.open, |root| root.child(deferred(self.launcher_view(window, cx)).with_priority(4)))
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
             .when_some(self.toast_view(cx), |root, toast| root.child(toast))
+            .when_some(self.confetti_overlay(), |root, burst| root.child(burst))
             .children(self.window_overlays(window.window_handle(), cx))
     }
 }

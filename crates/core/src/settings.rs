@@ -63,6 +63,18 @@ impl SaveMode {
     }
 }
 
+/// Whether a push that lands throws confetti, and where.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confetti {
+    /// A burst from the push button.
+    #[default]
+    Button,
+    /// A shower across the whole window.
+    Window,
+    Off,
+}
+
 /// A project on the rail: its main folder (where agents run and threads are
 /// filed), the name it goes by, and any further folders it spans.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -150,6 +162,8 @@ pub struct Settings {
     pub commit_box_height: Option<f32>,
     /// Whether missions (tiny games from the status bar) are offered; unset means they are.
     pub missions: Option<bool>,
+    /// Whether a push that lands throws confetti, and where.
+    pub confetti: Confetti,
     /// Whether an image's change shows before above after rather than beside it.
     pub image_diff_stacked: bool,
     /// Language servers beside or instead of the defaults, matched by name.
