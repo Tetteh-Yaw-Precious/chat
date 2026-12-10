@@ -93,7 +93,7 @@ impl Day {
 }
 
 /// The order the list shows `threads` in, newest first by `sort`, each with
-/// its section. A thread with nothing in it yet is new: it leads. One with no
+/// its section, leaving out hand-offs' children. A thread with nothing in it yet is new: it leads. One with no
 /// times to go on goes last, among the older ones. Ties keep the stored order.
 pub(super) fn thread_order(threads: &[Thread], sort: ThreadSort, now: chrono::DateTime<chrono::Local>) -> Vec<(Day, usize)> {
     use chrono::TimeZone;
@@ -119,7 +119,8 @@ pub(super) fn thread_order(threads: &[Thread], sort: ThreadSort, now: chrono::Da
             Day::Older
         }
     };
-    let mut order: Vec<(Option<i64>, usize)> = threads.iter().enumerate().map(|(i, t)| (key(t), i)).collect();
+    // A hand-off's child opens from its card in the parent, not the list.
+    let mut order: Vec<(Option<i64>, usize)> = threads.iter().enumerate().filter(|(_, t)| !t.hidden).map(|(i, t)| (key(t), i)).collect();
     // `None` sorts below every time.
     order.sort_by(|a, b| b.0.cmp(&a.0));
     order.into_iter().map(|(at, i)| (day(at), i)).collect()
@@ -135,7 +136,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
         TabKind::GitOutput(_) => Glyph::Branch.into(),
         TabKind::Browser(_) => Glyph::Globe.into(),
         TabKind::Commits(_) => Glyph::Graph.into(),
-        TabKind::Subagent(_) => Glyph::Subagent.into(),
+        TabKind::Subagent(_) | TabKind::Thread(_) => Glyph::Subagent.into(),
         TabKind::Search => IconName::Search.into(),
     }
 }
@@ -1108,6 +1109,16 @@ impl Workspace {
                     .when(stale, |s| s.opacity(0.5))
                     .child(row().w(px(14.)).flex_shrink_0().justify_center().child(state_mark(colors, t.state, t.unread)))
                     .child(one_line(t.title.clone(), 18.).flex_1().min_w_0())
+                    .when_some(self.children_running(t).filter(|n| *n > 0), |s, n| {
+                        s.child(
+                            div()
+                                .debug_selector(move || format!("children-running-{n}"))
+                                .flex_shrink_0()
+                                .text_size(px(crate::theme::scaled_ui(11.)))
+                                .text_color(rgb(colors.quiet))
+                                .child(format!("{n} running")),
+                        )
+                    })
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .on_click(cx.listener(move |s, _, _, cx| s.select_thread(i, cx))),
             );
@@ -1238,6 +1249,10 @@ impl Workspace {
                 let sha = super::history::short(sha);
                 (name.to_string(), if dir.is_empty() { sha } else { format!("{sha} · {dir}") })
             }
+            TabKind::Thread(row) => match self.thread_by_row_anywhere(*row) {
+                Some((p, i)) => (self.projects[p].threads[i].title.to_string(), "Hand-off".into()),
+                None => ("Thread".into(), String::new()),
+            },
             TabKind::Search => self.search_tab_name(cx),
             TabKind::Subagent(id) => {
                 let tool = self.current_thread().and_then(|t| crate::model::find_subagent(&t.blocks, id));
@@ -1285,6 +1300,7 @@ impl Workspace {
                     TabKind::GitOutput(root) => format!("Git output · {}", full(root)),
                     TabKind::Commits(root) => format!("Commits · {}", full(root)),
                     TabKind::CommitDiff(root, sha, path) => format!("Commit {} · {}", super::history::short(sha), full(&root.join(path))),
+                    TabKind::Thread(_) => format!("Hand-off · {}", self.tab_name(&t.kind, cx).0),
                     TabKind::Search => {
                         let (_, query) = self.search_tab_name(cx);
                         if query.is_empty() { "Search the project".to_string() } else { format!("Search · {query}") }
@@ -1434,7 +1450,7 @@ impl Workspace {
                     "Nothing is unstaged in this file anymore. This diff is out of date."
                 })
             }
-            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::CommitDiff(..) | TabKind::Subagent(_) | TabKind::Search => None,
+            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::CommitDiff(..) | TabKind::Subagent(_) | TabKind::Thread(_) | TabKind::Search => None,
         }
     }
 
@@ -1453,6 +1469,7 @@ impl Workspace {
             TabKind::Commits(root) => return self.history_view(root, window, cx),
             TabKind::CommitDiff(root, sha, path) => return self.commit_diff_view(root, sha, path, window, cx),
             TabKind::Subagent(id) => return self.subagent_view(id, window, cx),
+            TabKind::Thread(row) => return self.child_view(*row, window, cx),
             TabKind::Search => return self.project_search_view(window, cx),
         };
         // A Git diff that failed to load already says why in its place.
@@ -1677,7 +1694,7 @@ mod thread_order_tests {
     fn thread(id: usize, sent: &[i64]) -> Thread {
         let mut t = Thread::new(id, 0);
         for at in sent {
-            t.blocks.push(Block::User(Message { text: "hi".into(), at: Some(*at) }));
+            t.blocks.push(Block::User(Message { text: "hi".into(), at: Some(*at), from: Default::default() }));
             t.mark_active(*at);
         }
         t
@@ -1695,7 +1712,7 @@ mod thread_order_tests {
             {
                 // From before times were kept.
                 let mut t = Thread::new(5, 0);
-                t.blocks.push(Block::User(Message { text: "old".into(), at: None }));
+                t.blocks.push(Block::User(Message { text: "old".into(), at: None, from: Default::default() }));
                 t
             },
         ];

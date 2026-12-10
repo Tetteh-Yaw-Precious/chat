@@ -237,6 +237,7 @@ impl Workspace {
                     .with_priority(1),
                 )
             }))
+            .children(self.child_requests(colors, thread, cx))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
             .into_any_element()
     }
@@ -317,7 +318,7 @@ impl Workspace {
                 let now = chrono::Local::now();
                 column.pb(px(6.)).child(self.render_row(window, colors, thread.id, &thread.blocks, at, true, now, &on_link, cx))
             }
-            None => column.pb_5().gap(px(6.)).children(self.transcript_footer(colors, thread, cx)),
+            None => column.pb_5().gap(px(6.)).children(self.child_cards(colors, thread, cx)).children(self.transcript_footer(colors, thread, cx)),
         };
         div().w_full().child(content).into_any_element()
     }

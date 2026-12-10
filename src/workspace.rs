@@ -44,6 +44,9 @@ mod history;
 use chat_widgets::syntax;
 use chat_widgets::terminal;
 mod toast;
+mod child_tab;
+mod tasks;
+mod threads;
 mod transcript;
 mod usage;
 mod working;
@@ -155,6 +158,8 @@ pub enum TabKind {
     CommitDiff(PathBuf, String, PathBuf),
     /// A subagent's transcript, by the id of the current thread's call that started it.
     Subagent(String),
+    /// A hand-off's child thread, by its saved id, with its own composer.
+    Thread(i64),
     /// Text searched for across the project's folders (⌘ ⇧ F): one per project.
     Search,
 }
@@ -344,7 +349,14 @@ pub struct Workspace {
     /// The find bar's match on its way into view, and frames left to wait
     /// for it to be drawn (see `find::resolve_find`).
     find_target: std::cell::Cell<Option<(find::Hit, u8)>>,
+    /// Agents' `thread_wait` calls still waiting on a thread's turn to end.
+    thread_waits: Vec<threads::ThreadWait>,
+    /// Hand-offs from one thread to a child (`delegate_task`), saved with the threads.
+    tasks: Vec<crate::task::Task>,
     subagent_scroll: ScrollHandle,
+    /// The composers of open child tabs, by the child's saved id.
+    child_inputs: HashMap<i64, Entity<InputState>>,
+    child_scroll: ScrollHandle,
     /// Keep the transcript pinned to its end as output streams in. Scrolling up
     /// lets go; scrolling back to the end, sending, or switching threads takes hold again.
     follow: bool,
@@ -704,7 +716,10 @@ impl Workspace {
             transcript: chat::Transcript::new(),
             shown: Default::default(),
             find_target: Default::default(),
+            thread_waits: Vec::new(),
             subagent_scroll: ScrollHandle::new(),
+            child_inputs: HashMap::new(),
+            child_scroll: ScrollHandle::new(),
             follow: true,
             holding_transcript: None,
             thread_panels: cx.new(|_| ResizableState::default()),
@@ -814,6 +829,7 @@ impl Workspace {
             window_active: window.is_window_active(),
             editors: Rc::default(),
             missions: crate::missions::Missions::from_saved(store.as_ref().map(|s| s.load_missions()).unwrap_or_default()),
+            tasks: store.as_ref().map(|s| s.load_tasks()).unwrap_or_default(),
             mission_ui: missions::MissionUi::new(cx),
             store,
             remote: remote::RemoteState::new(),
@@ -858,6 +874,7 @@ impl Workspace {
         );
         // Before any agent starts, so each one is offered the worktree tool.
         workspace.listen_for_worktrees(cx);
+        workspace.recover_tasks(cx);
         workspace.watch_prototypes(cx);
         workspace.watch_thread_servers(cx);
         // Reopen where things were left: the thread that was on show, or the
@@ -1385,6 +1402,10 @@ impl Workspace {
                         Some(answer) => s.on_browser_call(thread, call, answer, cx),
                         None => {}
                     },
+                    crate::worktree_tool::Message::Threads { thread, call } => match answer {
+                        Some(answer) => s.on_thread_call(thread, call, answer, cx),
+                        None => {}
+                    },
                 });
                 if handled.is_err() {
                     break;
@@ -1493,7 +1514,8 @@ impl Workspace {
     /// away a while are let go of here, once what they hold is in the plan.
     fn save_plan(&mut self) -> Option<(std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>, store::Plan)> {
         let store = self.store.as_mut()?;
-        let plan = store.plan(&mut self.projects, &self.settings.agents);
+        let mut plan = store.plan(&mut self.projects, &self.settings.agents);
+        plan.tasks = self.tasks.clone();
         let writer = store.writer();
         self.unload_put_away(&plan.untouched());
         // A new thread has its id from its first save.
@@ -1550,6 +1572,7 @@ impl Workspace {
             }
         }
         let was_busy = thread.state.busy();
+        let was_waiting = thread.state == ThreadState::Waiting;
         if current && matches!(event, Event::Ask { .. }) {
             self.focus_ask = true;
         }
@@ -1580,6 +1603,12 @@ impl Workspace {
             }
         }
         thread.apply(event);
+        // Kept so the thread can be ranked while its session is stopped.
+        if let Some(mode) = thread.settings.iter().find(|s| s.role == agent::Role::Mode) {
+            thread.last_mode = Some(mode.current.clone());
+        }
+        let turn_over = was_busy && !thread.state.busy();
+        let needs_person = !was_waiting && thread.state == ThreadState::Waiting;
         // A turn that finishes out of sight waits to be read.
         let ended = was_busy && matches!(thread.state, ThreadState::Done | ThreadState::Failed);
         if ended && !seen {
@@ -1609,6 +1638,12 @@ impl Workspace {
         // undone by the next chunk, nor by a drag on the scrollbar.
         if current && self.follow && self.holding_transcript.is_none() {
             self.transcript.scroll_to_bottom();
+        }
+        if turn_over {
+            self.on_turn_end(id, cx);
+        }
+        if needs_person {
+            self.on_needs_person(id);
         }
         self.save_soon(cx);
         cx.notify();
@@ -1711,17 +1746,25 @@ impl Workspace {
         self.settings.project_picks.entry(key).or_default().insert(name, picks);
         let _ = self.settings.save();
     }
-    fn answer(&mut self, id: u64, answer: Option<(String, String)>, cx: &mut Context<Self>) {
-        let Some(thread) = self.current_thread_mut() else {
+    /// Answer permission request `id` of the thread with in-memory id `thread`.
+    fn answer(&mut self, thread: usize, id: u64, answer: Option<(String, String)>, cx: &mut Context<Self>) {
+        let Some((project, at)) = self.thread_at(thread) else { return };
+        self.answer_at(project, at, id, answer, cx);
+    }
+    /// Answer permission request `id` of the thread at `project`, `thread`,
+    /// if it's still waiting: ids count again in every session, so an old
+    /// one may share it.
+    fn answer_at(&mut self, project: usize, thread: usize, id: u64, answer: Option<(String, String)>, cx: &mut Context<Self>) {
+        let Some(thread) = self.projects.get_mut(project).and_then(|p| p.threads.get_mut(thread)) else {
             return;
         };
-        for block in &mut thread.blocks {
-            if let Block::Permission(p) = block
-                && p.id == id
-            {
-                p.chosen = Some(answer.as_ref().map_or("Dismissed".into(), |(_, name)| name.clone()));
-            }
-        }
+        let Some(waiting) = thread.blocks.iter_mut().find_map(|b| match b {
+            Block::Permission(p) if p.id == id && p.chosen.is_none() => Some(p),
+            _ => None,
+        }) else {
+            return;
+        };
+        waiting.chosen = Some(answer.as_ref().map_or("Dismissed".into(), |(_, name)| name.clone()));
         thread.send(Command::Answer { id, answer: answer.map(|(id, _)| id) });
         if !thread.awaiting_user() && thread.state == ThreadState::Waiting {
             thread.state = ThreadState::Running;
@@ -1731,6 +1774,9 @@ impl Workspace {
     fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(thread) = self.current_thread() {
             thread.send(Command::Cancel);
+        }
+        if let Some(row) = self.current_thread().and_then(|t| t.stored) {
+            self.pause_children(row);
         }
         cx.notify();
     }
@@ -1767,8 +1813,11 @@ impl Workspace {
         if thread.blocks.is_empty() {
             thread.title = title.lines().next().unwrap_or_default().to_string().into();
         }
-        let id = thread.id;
+        let (id, row) = (thread.id, thread.stored);
         thread.submit(shown, text, mode == FollowUpMode::Steer);
+        if let Some(row) = row {
+            self.resume_children(row, cx);
+        }
         self.quote_marks.retain(|m| m.thread != id);
         self.clear_composer = true;
         self.clear_browser_notes(cx);

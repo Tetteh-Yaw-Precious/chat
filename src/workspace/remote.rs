@@ -568,6 +568,9 @@ impl Workspace {
             Request::Stop { thread } => {
                 if let Some((p, i)) = self.locate(thread) {
                     self.projects[p].threads[i].send(Command::Cancel);
+                    if let Some(row) = self.projects[p].threads[i].stored {
+                        self.pause_children(row);
+                    }
                 }
             }
             Request::Answer { thread, permission, answer } => {
@@ -680,6 +683,9 @@ impl Workspace {
             t.title = text.lines().next().unwrap_or_default().chars().take(80).collect::<String>().into();
         }
         t.submit(text.clone(), text, steer);
+        if let Some(row) = t.stored {
+            self.resume_children(row, cx);
+        }
         self.save_soon(cx);
     }
 
@@ -761,7 +767,7 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(lane, p)| {
-                let shown = p.threads.iter().filter(|t| !t.is_blank());
+                let shown = p.threads.iter().filter(|t| !t.is_blank() && !t.hidden);
                 let latest = shown.clone().max_by_key(|t| t.active_at.or(t.created_at).unwrap_or(0));
                 ProjectInfo {
                     key: project_key(p),
@@ -838,7 +844,7 @@ impl Workspace {
         for (n, b) in t.blocks[start..].iter().enumerate() {
             let index = start + n;
             blocks.push(match b {
-                Block::User(m) => with_media(json!({"kind": "user", "index": index, "text": m.text.to_string(), "at": m.at}), &m.text, shared),
+                Block::User(m) => with_media(json!({"kind": "user", "index": index, "text": m.text.to_string(), "at": m.at, "from": sender_label(&m.from)}), &m.text, shared),
                 Block::Text(text) => with_media(json!({"kind": "text", "index": index, "text": text}), text, shared),
                 Block::Thought(_) => continue,
                 Block::Tool(call) => {
@@ -1272,11 +1278,20 @@ fn repo_json(folder: &std::path::Path, snapshot: Result<crate::git::Snapshot, St
     })
 }
 
+/// Who sent a message the person didn't, as the phone shows it.
+fn sender_label(from: &crate::model::Sender) -> Option<String> {
+    match from {
+        crate::model::Sender::Person => None,
+        crate::model::Sender::Chat => Some("From Chat: your hand-offs' results".into()),
+        crate::model::Sender::Thread { title, .. } => Some(format!("From thread \u{201c}{title}\u{201d}")),
+    }
+}
+
 fn thread_infos(project: &Project) -> Vec<ThreadInfo> {
     let mut threads: Vec<ThreadInfo> = project
         .threads
         .iter()
-        .filter(|t| !t.is_blank())
+        .filter(|t| !t.is_blank() && !t.hidden)
         .map(|t| ThreadInfo {
             id: t.id,
             title: t.title.to_string(),
