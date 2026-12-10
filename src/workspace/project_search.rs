@@ -9,7 +9,7 @@ use crate::icons::Glyph;
 use chat_core::project_search::{self as engine, FileMatches, Query, Summary};
 use gpui_component::{
     Disableable, Icon, IconName, Sizable,
-    button::Button,
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent},
 };
 use std::{
@@ -187,6 +187,21 @@ impl ProjectSearch {
         if let Some(row) = self.rows.iter().position(|r| *r == Row::Line(f, l)) {
             self.scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
+    }
+
+    /// Every file folded away.
+    fn all_folded(&self) -> bool {
+        !self.results.is_empty() && self.results.iter().all(|f| self.collapsed.contains(&f.path))
+    }
+
+    /// Fold every file, or open them all when they already are.
+    fn toggle_all_folded(&mut self) {
+        if self.all_folded() {
+            self.collapsed.clear();
+        } else {
+            self.collapsed.extend(self.results.iter().map(|f| f.path.clone()));
+        }
+        self.relayout();
     }
 
     fn toggle_folded(&mut self, path: &Path) {
@@ -578,7 +593,29 @@ impl Workspace {
             if search.summary.is_some_and(|s| s.limited) {
                 text = format!("Showing the first {text} — narrow the search to see the rest");
             }
-            Some(row().gap(px(6.)).when(running, |s| s.child(spinner(colors))).child(label(colors, text)).into_any_element())
+            let folded = search.all_folded();
+            let fold = (!search.results.is_empty()).then(|| {
+                Button::new("search-fold-all")
+                    .icon(if folded { Icon::from(IconName::ChevronsUpDown) } else { Glyph::ChevronsDownUp.into() })
+                    .label(if folded { "Expand all" } else { "Collapse all" })
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        let id = s.current_project().id;
+                        if let Some(search) = s.searches.get_mut(&id) {
+                            search.toggle_all_folded();
+                        }
+                        cx.notify();
+                    }))
+            });
+            Some(
+                row()
+                    .gap(px(6.))
+                    .when(running, |s| s.child(spinner(colors)))
+                    .child(label(colors, text).flex_1().min_w_0())
+                    .children(fold)
+                    .into_any_element(),
+            )
         } else {
             None
         };

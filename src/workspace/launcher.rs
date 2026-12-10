@@ -23,10 +23,14 @@ const RECENT_THREADS: usize = 6;
 const ROW: f32 = 30.;
 /// The most the list may take of the panel's height, below the box to type in.
 const LIST_MAX: f32 = 398.;
+/// The line under the symbols saying servers are still at work.
+const FOOTER: f32 = 26.;
 /// How long typing rests before the servers are asked.
 pub(super) const SYMBOL_DELAY: Duration = Duration::from_millis(120);
+/// How often a search asks again while a server is starting or indexing.
+const RECHECK: Duration = Duration::from_secs(1);
 /// How long a search waits for a server that's still starting.
-const SERVER_WAIT: Duration = Duration::from_secs(60);
+const SERVER_WAIT: Duration = Duration::from_secs(10 * 60);
 
 pub(super) struct Launcher {
     pub input: Entity<InputState>,
@@ -49,6 +53,8 @@ pub(super) struct Symbols {
     pub scroll: UniformListScrollHandle,
     /// Why there's nothing to list (yet).
     pub note: Option<SharedString>,
+    /// Servers still starting or indexing, whose answers may grow.
+    pub pending: Option<SharedString>,
     task: Option<Task<()>>,
 }
 
@@ -525,9 +531,33 @@ impl Workspace {
                                     .prefix(icon(IconName::Search).text_color(rgb(colors.muted))),
                             ),
                     )
-                    .child(list),
+                    .child(list)
+                    .children(self.symbol_footer(colors, cx)),
             )
             .into_any_element()
+    }
+
+    /// Under the symbols: which servers are still starting or indexing, so a
+    /// short list doesn't pass for all there is.
+    fn symbol_footer(&self, colors: Palette, cx: &App) -> Option<Div> {
+        let pending = self.launcher.symbols.pending.clone().filter(|_| self.symbol_mode(cx))?;
+        Some(
+            row()
+                .flex_shrink_0()
+                .h(px(FOOTER))
+                .px_3()
+                .gap(px(6.))
+                .border_t_1()
+                .border_color(rgb(colors.border))
+                .text_size(px(crate::theme::scaled_ui(11.)))
+                .text_color(rgb(colors.quiet))
+                .debug_selector(|| "launcher-pending".into())
+                // The loader turns while they work.
+                .child(div().flex_shrink_0().with_animation("launcher-pending-spin", Animation::new(Duration::from_secs(1)).repeat(), move |d, t| {
+                    d.child(icon(IconName::LoaderCircle).size(px(12.)).text_color(rgb(colors.quiet)).rotate(percentage(t)))
+                }))
+                .child(div().flex_1().min_w_0().truncate().child(format!("{pending} — more symbols may follow"))),
+        )
     }
 }
 
@@ -542,35 +572,38 @@ impl Workspace {
         }
     }
 
-    /// Ready servers working on the current project, and the name of one
-    /// still on its way, if any.
-    fn project_servers(&self) -> (Vec<(u64, Arc<Client>)>, Option<String>) {
+    /// The servers `@` or `#` asks: the ready one with `file` open, else every
+    /// ready one working on the current project. Also what those still on
+    /// their way are doing ("rust-analyzer · Indexing 40%"); a server that's
+    /// loading answers with what it has so far, often nothing.
+    fn symbol_servers(&self, file: Option<&Path>) -> (Vec<(u64, Arc<Client>)>, Vec<String>) {
         let roots = self.current_project().roots();
-        let ours = |root: &Path| roots.iter().any(|r| root.starts_with(r) || r.starts_with(root));
+        let ours = |s: &crate::lsp::Server| match file {
+            Some(path) => s.has(path),
+            None => roots.iter().any(|r| s.root.starts_with(r) || r.starts_with(&s.root)),
+        };
+        let mut servers: Vec<_> = self.servers.all.iter().filter(|(_, s)| ours(s)).collect();
+        servers.sort_by_key(|(id, _)| **id);
         let mut ready = Vec::new();
-        let mut coming = None;
-        for (id, server) in self.servers.all.iter().filter(|(_, s)| ours(&s.root)) {
-            match (server.is_ready(), &server.client) {
-                (true, Some(client)) => ready.push((*id, client.clone())),
-                _ if matches!(server.status, crate::lsp::Status::Starting | crate::lsp::Status::Installing) => coming = Some(server.spec.name.clone()),
+        let mut pending = Vec::new();
+        for (id, server) in servers {
+            let name = &server.spec.name;
+            match (&server.status, &server.client) {
+                (crate::lsp::Status::Ready, Some(client)) => {
+                    ready.push((*id, client.clone()));
+                    if let Some(work) = server.busy() {
+                        pending.push(format!("{name} · {work}"));
+                    }
+                }
+                (crate::lsp::Status::Starting, _) => pending.push(format!("{name} starting…")),
+                (crate::lsp::Status::Installing, _) => pending.push(format!("{name} installing…")),
                 _ => {}
             }
         }
-        ready.sort_by_key(|(id, _)| *id);
-        (ready, coming)
-    }
-
-    /// The ready server with `path` open, and one on its way.
-    fn file_server(&self, path: &Path) -> (Option<(u64, Arc<Client>)>, Option<String>) {
-        let mut coming = None;
-        for (id, server) in self.servers.all.iter().filter(|(_, s)| s.has(path)) {
-            match (server.is_ready(), &server.client) {
-                (true, Some(client)) => return (Some((*id, client.clone())), None),
-                _ if matches!(server.status, crate::lsp::Status::Starting | crate::lsp::Status::Installing) => coming = Some(server.spec.name.clone()),
-                _ => {}
-            }
+        if file.is_some() {
+            ready.truncate(1);
         }
-        (None, coming)
+        (ready, pending)
     }
 
     /// Ask the servers again when what's typed calls for it: each workspace
@@ -612,85 +645,96 @@ impl Workspace {
             if file.is_none() {
                 cx.background_executor().timer(SYMBOL_DELAY).await;
             }
-            // Wait for a server that's starting; say so meanwhile.
+            // Ask, and while a server is still starting or indexing, ask again
+            // every so often: what it knows grows as it goes.
             let started = std::time::Instant::now();
-            let servers = loop {
-                let Ok((ready, coming)) = this.update(cx, |s, _| match &file {
-                    Some(path) => {
-                        let (ready, coming) = s.file_server(path);
-                        (ready.into_iter().collect::<Vec<_>>(), coming)
-                    }
-                    None => s.project_servers(),
-                }) else {
-                    return;
-                };
-                if !ready.is_empty() {
-                    break ready;
-                }
-                let note: SharedString = match coming {
-                    Some(name) if started.elapsed() < SERVER_WAIT => format!("Waiting for {name}…").into(),
-                    _ if file.is_some() => "No language server for this file.".into(),
-                    _ => "No language server is running. Open a file of the project to start one.".into(),
-                };
-                let waiting = note.starts_with("Waiting");
-                if this.update(cx, |s, cx| {
-                    s.launcher.symbols.note = Some(note);
-                    cx.notify();
-                }).is_err() || !waiting {
-                    return;
-                }
-                cx.background_executor().timer(Duration::from_millis(400)).await;
-            };
-            let asks = servers.into_iter().map(|(id, client)| match &file {
-                Some(path) => {
-                    let path = path.clone();
-                    let Some(uri) = crate::lsp::uri(&path) else { return futures::future::ready(Ok(Vec::new())).boxed_local() };
-                    let params = DocumentSymbolParams {
-                        text_document: TextDocumentIdentifier { uri },
-                        work_done_progress_params: Default::default(),
-                        partial_result_params: Default::default(),
+            loop {
+                let Ok((ready, pending)) = this.update(cx, |s, _| s.symbol_servers(file.as_deref())) else { return };
+                let pending: Option<SharedString> = (!pending.is_empty() && started.elapsed() < SERVER_WAIT).then(|| pending.join(", ").into());
+                if ready.is_empty() {
+                    let note: SharedString = match &pending {
+                        Some(work) => format!("Waiting for {work}").into(),
+                        None if file.is_some() => "No language server for this file.".into(),
+                        None => "No language server is running. Open a file of the project to start one.".into(),
                     };
-                    client.call::<DocumentSymbolRequest>(params).map(move |r| r.map(|found| from_document(id, &path, found))).boxed_local()
-                }
-                None => {
-                    let params = WorkspaceSymbolParams { query: query.clone(), work_done_progress_params: Default::default(), partial_result_params: Default::default() };
-                    client.call::<WorkspaceSymbolRequest>(params).map(move |r| r.map(|found| from_workspace(id, found))).boxed_local()
-                }
-            });
-            let answers = futures::future::join_all(asks).await;
-            this.update(cx, |s, cx| {
-                let mut found = Vec::new();
-                let mut failed = None;
-                for answer in answers {
-                    match answer {
-                        Ok(more) => found.extend(more),
-                        Err(e) => failed = Some(format!("{e:#}")),
+                    let wait = pending.is_some();
+                    let shown = this.update(cx, |s, cx| {
+                        s.launcher.symbols.note = Some(note);
+                        cx.notify();
+                    });
+                    if shown.is_err() || !wait {
+                        return;
                     }
+                    cx.background_executor().timer(RECHECK).await;
+                    continue;
                 }
-                // The same symbol from two servers (or twice from one) shows once.
-                let mut seen = std::collections::HashSet::new();
-                found.retain(|f| seen.insert((f.path.clone(), f.range.start, f.name.clone())));
-                for f in &mut found {
-                    let line = f.range.start.line + 1;
-                    let place = if file.is_some() { line.to_string() } else { format!("{}:{line}", s.relative(&f.path)) };
-                    f.detail = match &f.container {
-                        Some(c) if !c.is_empty() => format!("{} in {c} · {place}", kind_name(f.kind)),
-                        _ => format!("{} · {place}", kind_name(f.kind)),
+                let asks = ready.into_iter().map(|(id, client)| match &file {
+                    Some(path) => {
+                        let path = path.clone();
+                        let Some(uri) = crate::lsp::uri(&path) else { return futures::future::ready(Ok(Vec::new())).boxed_local() };
+                        let params = DocumentSymbolParams {
+                            text_document: TextDocumentIdentifier { uri },
+                            work_done_progress_params: Default::default(),
+                            partial_result_params: Default::default(),
+                        };
+                        client.call::<DocumentSymbolRequest>(params).map(move |r| r.map(|found| from_document(id, &path, found))).boxed_local()
                     }
-                    .into();
-                }
-                let symbols = &mut s.launcher.symbols;
-                symbols.note = Some(match failed {
-                    Some(e) if found.is_empty() => e.into(),
-                    _ => "No symbols match.".into(),
+                    None => {
+                        let params = WorkspaceSymbolParams { query: query.clone(), work_done_progress_params: Default::default(), partial_result_params: Default::default() };
+                        client.call::<WorkspaceSymbolRequest>(params).map(move |r| r.map(|found| from_workspace(id, found))).boxed_local()
+                    }
                 });
-                symbols.found = Rc::new(found);
-                s.launcher.selected = 0;
-                s.rank_symbols(cx);
-                cx.notify();
-            })
-            .ok();
+                let answers = futures::future::join_all(asks).await;
+                let more = pending.is_some();
+                let shown = this.update(cx, |s, cx| {
+                    s.take_symbols(answers, file.is_some(), pending, cx);
+                    cx.notify();
+                });
+                if shown.is_err() || !more {
+                    return;
+                }
+                cx.background_executor().timer(RECHECK).await;
+            }
         }));
+    }
+
+    /// Take the servers' answers in, keeping the selection if they're what was listed already.
+    fn take_symbols(&mut self, answers: Vec<anyhow::Result<Vec<Found>>>, file: bool, pending: Option<SharedString>, cx: &mut Context<Self>) {
+        let mut found = Vec::new();
+        let mut failed = Vec::new();
+        for answer in answers {
+            match answer {
+                Ok(more) => found.extend(more),
+                Err(e) => failed.push(format!("{e:#}")),
+            }
+        }
+        // The same symbol from two servers (or twice from one) shows once.
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|f| seen.insert((f.path.clone(), f.range.start, f.name.clone())));
+        let symbols = &mut self.launcher.symbols;
+        symbols.pending = pending;
+        symbols.note = Some(match failed.first() {
+            Some(e) if found.is_empty() => e.clone().into(),
+            _ if symbols.pending.is_some() => "Nothing yet.".into(),
+            _ => "No symbols match.".into(),
+        });
+        let same = found.len() == symbols.found.len()
+            && found.iter().zip(symbols.found.iter()).all(|(a, b)| a.name == b.name && a.path == b.path && a.range == b.range);
+        if same {
+            return;
+        }
+        for f in &mut found {
+            let line = f.range.start.line + 1;
+            let place = if file { line.to_string() } else { format!("{}:{line}", self.relative(&f.path)) };
+            f.detail = match &f.container {
+                Some(c) if !c.is_empty() => format!("{} in {c} · {place}", kind_name(f.kind)),
+                _ => format!("{} · {place}", kind_name(f.kind)),
+            }
+            .into();
+        }
+        self.launcher.symbols.found = Rc::new(found);
+        self.launcher.selected = 0;
+        self.rank_symbols(cx);
     }
 
     fn symbol_mode(&self, cx: &App) -> bool {
@@ -733,31 +777,35 @@ impl Workspace {
         let selected = self.launcher.selected.min(shown.len().saturating_sub(1));
         let weak = cx.weak_entity();
         // Tall enough for what's listed, up to what the panel has room for.
-        let height = (shown.len() as f32 * ROW + 8.).min(LIST_MAX);
+        let room = LIST_MAX - if symbols.pending.is_some() { FOOTER } else { 0. };
+        let height = (shown.len() as f32 * ROW + 8.).min(room);
         let list = uniform_list("launcher-symbols", shown.len(), move |range, _, _| {
             range
                 .map(|n| {
                     let f = &found[shown[n]];
                     let (glyph, tint) = kind_look(f.kind, colors);
                     let weak = weak.clone();
-                    row()
-                        .id(("launcher-symbol", n))
-                        .debug_selector(move || format!("launcher-symbol:{n}"))
-                        .h(px(ROW))
-                        .mx_1()
-                        .px_2()
-                        .gap(px(8.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .when(n == selected, |s| s.bg(rgb(colors.selected)))
-                        .when(n != selected, |s| s.hover(|s| s.bg(rgb(colors.hover))))
-                        .child(icon(glyph).text_color(rgb(tint)))
-                        // Its name in the code font, its whereabouts after in the interface's.
-                        .child(div().flex_shrink().min_w(px(40.)).truncate().mono_font().text_color(rgb(colors.text)).child(f.name.clone()))
-                        .child(div().flex_1().min_w_0().truncate().text_color(rgb(colors.quiet)).child(f.detail.clone()))
-                        .on_click(move |_, window, cx| {
-                            weak.update(cx, |s, cx| s.launcher_pick(Some(n), window, cx)).ok();
-                        })
+                    // Each row is laid out on its own, as wide as its text unless
+                    // told otherwise: full width, the inset as padding around it.
+                    div().w_full().h(px(ROW)).px_1().child(
+                        row()
+                            .id(("launcher-symbol", n))
+                            .debug_selector(move || format!("launcher-symbol:{n}"))
+                            .size_full()
+                            .px_2()
+                            .gap(px(8.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(n == selected, |s| s.bg(rgb(colors.selected)))
+                            .when(n != selected, |s| s.hover(|s| s.bg(rgb(colors.hover))))
+                            .child(icon(glyph).text_color(rgb(tint)))
+                            // Its name in the code font, its whereabouts after in the interface's.
+                            .child(div().flex_shrink().min_w(px(40.)).truncate().mono_font().text_color(rgb(colors.text)).child(f.name.clone()))
+                            .child(div().flex_1().min_w_0().truncate().text_color(rgb(colors.quiet)).child(f.detail.clone()))
+                            .on_click(move |_, window, cx| {
+                                weak.update(cx, |s, cx| s.launcher_pick(Some(n), window, cx)).ok();
+                            })
+                    )
                 })
                 .collect()
         })

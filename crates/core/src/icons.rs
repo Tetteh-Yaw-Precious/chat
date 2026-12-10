@@ -86,13 +86,15 @@ pub enum Glyph {
     List,
     Diamond,
     TypeParam,
+    /// Folding every file of the search results.
+    ChevronsDownUp,
 }
 
 const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 65] = [
+    pub const ALL: [Glyph; 66] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
@@ -158,6 +160,7 @@ impl Glyph {
         Self::List,
         Self::Diamond,
         Self::TypeParam,
+        Self::ChevronsDownUp,
     ];
     fn file(self) -> &'static str {
         match self {
@@ -226,6 +229,7 @@ impl Glyph {
             Self::List => "list.svg",
             Self::Diamond => "diamond.svg",
             Self::TypeParam => "type.svg",
+            Self::ChevronsDownUp => "chevrons-down-up.svg",
         }
     }
 }
@@ -263,6 +267,7 @@ fn svg(file: &str) -> Option<&'static str> {
             r#"<path d="M17 3v10"/><path d="m12.67 5.5 8.66 5"/><path d="m12.67 10.5 8.66-5"/><path d="M9 17a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2v-2z"/>"#
         }
         "list-filter.svg" => r#"<path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/>"#,
+        "chevrons-down-up.svg" => r#"<path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/>"#,
         "square-function.svg" => {
             r#"<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><path d="M9 17c2 0 2.8-1 2.8-2.8V10c0-2 1-3.3 3.2-3"/><path d="M9 11.2h5.7"/>"#
         }

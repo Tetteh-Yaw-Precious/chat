@@ -1466,6 +1466,28 @@ fn image_chips_preview_on_hover(cx: &mut TestAppContext) {
     d.cx.simulate_mouse_move(over_image + gpui::point(px(0.), px(-200.)), None, Modifiers::none());
     d.settle();
     assert_eq!(previewing(&mut d), None, "leaving the composer hides it");
+
+    // Sent, the image's chip in the thread previews it too; the file's doesn't.
+    use crate::model::{Block, Message};
+    let shown = d.cx.update(|_, cx| super::composer_view::replace_file_mentions(&composer.read(cx).content(), super::composer_view::Mentions::Chips));
+    d.act(move |s, cx| {
+        s.start_thread(cx);
+        s.current_thread_mut().unwrap().blocks.push(Block::User(Message { text: shown.clone().into(), at: None }));
+        s.composer.update(cx, |c, cx| c.set_content(Default::default(), cx));
+    });
+    d.settle();
+    let _ = chat_widgets::md::peekable_chips();
+    d.cx.update(|window, _| window.refresh());
+    d.settle();
+    let (mut chips, _) = chat_widgets::md::peekable_chips();
+    chips.dedup();
+    assert_eq!(chips.len(), 1, "only the image's chip previews: {chips:?}");
+    d.cx.simulate_mouse_move(chips[0].center(), None, Modifiers::none());
+    d.settle();
+    assert!(chat_widgets::md::peekable_chips().1, "hovering it shows the picture");
+    d.cx.simulate_mouse_move(chips[0].center() + gpui::point(px(0.), px(60.)), None, Modifiers::none());
+    d.settle();
+    assert!(!chat_widgets::md::peekable_chips().1, "moving off puts it away");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -3204,6 +3226,10 @@ fn finds_symbols_from_command_k(cx: &mut TestAppContext) {
     d.keys("cmd-r");
     d.wait("util.rs's symbols", 60, |d| !names(d).is_empty());
     assert_eq!(names(&mut d), vec!["twice".to_string()]);
+    // The row spans the panel, inset alike on both sides.
+    let (panel, row) = (d.cx.debug_bounds("launcher").unwrap(), d.cx.debug_bounds("launcher-symbol:0").unwrap());
+    let (left, right) = (row.left() - panel.left(), panel.right() - row.right());
+    assert!(left > px(2.) && (left - right).abs() < px(1.), "row inset {left:?} left, {right:?} right");
 
     // A file with thousands of symbols draws only the rows in view, and the
     // selection brings its row into view.
